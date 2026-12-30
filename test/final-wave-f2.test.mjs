@@ -82,7 +82,8 @@ for (const directory of ['missing', 'unwritable']) {
     f.ledger.append({ type: 'consult_finished', request_id: 'prior', status: 'answered',
       failure_key: f.ledger.state.job.trigger_state.predecessor.key,
       failure_class: 'exit:1', failure_call_id: 'older', same_failure_recurred_after: null });
-    await assert.doesNotReject(f.call('two', '', { toolName: 'read' }));
+    const second = await f.call('two');
+    await assert.doesNotReject(f.result(second));
     assert.equal(f.ledger.request('prior').same_failure_recurred_after, true);
   });
 }
@@ -106,10 +107,15 @@ test('F2 real detector supplies the last two bounded failure tails to the dispat
 
 test('F2 per-call persistence is bounded and cold replay preserves dedupe and pending ancestry', async t => {
   const f = fixture(t);
+  for (let n = 1; n <= 100; n++) {
+    await f.result(await f.call(`pass-${n}`, 'node check.mjs'), 0);
+  }
+  assert.equal(f.calls.appendEntry.filter(([, data]) => data.type === 'trigger_state_recorded').length, 0,
+    'standalone passing bash calls must not bloat the session journal');
   const sizes = [];
   let bytesAt100;
   for (let n = 1; n <= 600; n++) {
-    await f.result(await f.call(`call-${n}`, 'node check.mjs'), 0);
+    await f.result(await f.call(`call-${n}`, `node check.mjs --step=${n}`), 1);
     const last = f.calls.appendEntry.findLast(([, data]) => data.type === 'trigger_state_recorded')[1];
     sizes.push(Buffer.byteLength(JSON.stringify(last)));
     if (n === 100) bytesAt100 = Buffer.byteLength(JSON.stringify(f.entries));
@@ -117,18 +123,17 @@ test('F2 per-call persistence is bounded and cold replay preserves dedupe and pe
   assert.ok(Math.max(...sizes) < 5000, `largest persisted trigger entry: ${Math.max(...sizes)}`);
   assert.ok(Buffer.byteLength(JSON.stringify(f.entries)) < bytesAt100 * 6.2);
   await f.result(await f.call('failure'));
-  const wrapper = await f.call('pending-wrapper', '', { toolName: 'eval' });
   await f.call('oracle-parent', '', { toolName: 'oracle_consult' });
   const branch = structuredClone(f.entries);
   const cold = fixture(t, { entries: branch });
   cold.ctx.cwd = f.ctx.cwd;
   assert.deepEqual(cold.ledger.state, f.ledger.state);
   const revision = cold.ledger.state.job.progress_revision;
-  await cold.result(await cold.call('call-1', 'node check.mjs'), 0);
+  await cold.result(await cold.call('call-1', 'node check.mjs --step=1'), 1);
   assert.equal(cold.ledger.state.job.progress_revision, revision);
   await cold.result(await cold.call('oracle-child', 'npm test', { parentToolCallId: 'oracle-parent' }));
   assert.equal(cold.ledger.state.job.progress_revision, revision);
-  await cold.result(await cold.call('nested', 'npm test', { parentToolCallId: wrapper.toolCallId }));
+  await cold.result(await cold.call('nested', 'npm test', { parentToolCallId: 'pending-wrapper' }));
   assert.equal(cold.ledger.state.job.counters.failure_nudges, 1);
   assert.deepEqual(replayLedger(cold.entries), cold.ledger.state);
   // Selecting a historical branch restores its predecessor and emitted flag.

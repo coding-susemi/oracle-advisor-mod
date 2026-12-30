@@ -1,32 +1,76 @@
 {
-  "v": 1,
+  "v": 2,
   "profiles": {
     "claude": {
-      "model": "anthropic-subscription/claude-opus-5-5:max",
+      "model": "dori-google/claude-opus-5-5:high",
       "family": "claude"
     },
-    "gpt": {
-      "model": "chatgpt-subscription/gpt-6-astra:high",
+    "neon": {
+      "model": "dori-google/gemini-4-neon:xhigh",
+      "family": "gemini"
+    },
+    "astra-high": {
+      "model": "chatgpt-subscription/gpt-6.3-astra:high",
+      "family": "gpt"
+    },
+    "astra-xhigh": {
+      "model": "chatgpt-subscription/gpt-6.3-astra:xhigh",
       "family": "gpt"
     }
   },
-  "by_family": {
-    "claude": {
-      "work": "gpt",
-      "completion": "gpt"
+  "by_agent": {
+    "atlas": {
+      "work": "claude",
+      "completion": "neon"
     },
-    "gpt": {
+    "sisyphus": {
       "work": "claude",
       "completion": "claude"
     },
-    "other": {
+    "hephaestus": {
       "work": "claude",
-      "completion": "gpt"
+      "completion": "neon"
     }
   },
-  "by_agent": {},
+  "by_family": {
+    "gemini_fast": {
+      "work": "claude",
+      "completion": "neon"
+    },
+    "gpt": {
+      "work": "claude",
+      "completion": "neon"
+    },
+    "deepseek": {
+      "work": "claude",
+      "completion": "neon"
+    },
+    "other": {
+      "work": "claude",
+      "completion": "neon"
+    },
+    "gemini_pro": {
+      "work": "claude",
+      "completion": "claude"
+    },
+    "claude": {
+      "work": "neon",
+      "completion": "neon"
+    }
+  },
   "by_nature": {
-    "design": "claude",
-    "lowlevel": "gpt"
+    "visual_ui_3d": "astra-high",
+    "lowlevel_debug": "astra-xhigh",
+    "architecture_plan": "neon",
+    "code_spec_review": "claude"
+  },
+  "escalation": {
+    "after_work_recurrence": {
+      "from_profiles": [
+        "claude",
+        "neon"
+      ],
+      "to": "astra-xhigh"
+    }
   }
 }

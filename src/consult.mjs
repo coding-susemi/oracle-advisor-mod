@@ -1,27 +1,37 @@
-import { appendFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { CONSULT_CAP, WORK_CONSULTS, RECEIPT_FIELDS } from './contracts.mjs';
 import { buildDossier, buildOraclePrompt, parseVerdict, saveAdvice } from './protocol.mjs';
 import { effectiveOracleTools } from '../scripts/oracle-policy.mjs';
 import { consultPending } from './ledger.mjs';
-import { familyOf, validateRouting, resolveAdvisor } from './seams.mjs';
-import { isTaskFencedOrPaused } from './transport.mjs';
+import { familyOf, loadEffectiveRoutingTable, pickProfileForAdvisor, resolveAdvisor } from './seams.mjs';
+import { isTaskFencedOrPausedSync } from './transport.mjs';
+import { leafIdOf, readBranch } from './session-branch.mjs';
 
 const agentDirectory = () => process.env.SENPI_CODING_AGENT_DIR ?? process.env.OMO_CODING_AGENT_DIR;
 const remaining = job => CONSULT_CAP - (job?.counters.consults ?? 0);
 const result = (details, text) => ({
   content: [{ type: 'text', text }], details, structuredContent: details,
 });
-const ADVISORS = ['claude', 'gpt'];
-// A main pick is honoured only by a profile whose pinned model is that family;
-// an unpinned profile would inherit the oracle role model, so it is not a pick.
-const pickedProfile = (table, family) => {
-  const profiles = table?.profiles ?? {};
-  const fits = name => typeof profiles[name]?.model === 'string' &&
-    familyOf(profiles[name].model.split('/').at(-1).split(':')[0]) === family;
-  return fits(family) ? family : Object.keys(profiles).find(fits) ?? null;
-};
+const ADVISORS = ['claude', 'gpt', 'gemini', 'neon', 'astra'];
+
+function coolingDown(history, turn) {
+  const [prior, last] = history.filter(request => request.dispatched).slice(-2);
+  return ['unavailable', 'quota', 'oracle_dead'].includes(last?.status) &&
+    prior?.status === last.status && turn - last.nudger_tool_turn < 5;
+}
+
+function recurrentDigest(history, table, failureDigest) {
+  const from = table?.escalation?.after_work_recurrence?.from_profiles ?? ['claude', 'neon'];
+  const previous = history.findLast(request => request.kind === 'work' && request.status === 'answered' &&
+    from.includes(request.advisor_profile ?? request.advisor?.profile) && request.failure_digest &&
+    (failureDigest ? request.failure_digest === failureDigest : request.same_failure_recurred_after === true));
+  if (!previous || history.some(request => request.failure_digest === previous.failure_digest &&
+    (request.advisor_source ?? request.advisor?.source) === 'escalation' &&
+    (request.counted || consultPending(request)))) return null;
+  return previous.failure_digest;
+}
 const validArguments = args => args && typeof args === 'object' && !Array.isArray(args) &&
   Object.keys(args).every(key => ['kind', 'question', 'claims', 'purpose', 'advisor'].includes(key)) &&
   ['work', 'completion'].includes(args.kind) && typeof args.question === 'string' &&
@@ -75,14 +85,17 @@ export function registerConsultTool(pi, runtime, {
         ? runtime.transport.cancel(ctx).then(() => cancelled) : cancelled;
     },
   };
-  function receipt(record, event = 'consult', checkpoint) {
+  // The host awaits each session_start listener. Fence a reload here, before
+  // later listeners can yield and let a pending dispatch cross the rebuild.
+  pi.on('session_start', () => {
+    if (runtime.getSessionStatus() === 'lead') runtime.consult.invalidate('interrupted');
+  });
+  function receipt(record, event = 'consult') {
     const agent = agentDir();
     if (!agent) return;
     const directory = join(agent, 'logs');
-    checkpoint?.();
     try { mkdirSync(directory, { recursive: true }); }
     catch { return; }
-    checkpoint?.();
     try {
       appendFileSync(join(directory, 'oracle-advisor.jsonl'), JSON.stringify({
         at: new Date(now()).toISOString(), event,
@@ -93,31 +106,6 @@ export function registerConsultTool(pi, runtime, {
       }) + '\n');
     } catch { /* Optional accounting I/O must not fail the main's tool. */ }
   }
-    function loadRoutingTable(sessionId, ctx) {
-      const dir = agentDir();
-      if (!dir) return { table: null, status: 'table_absent' };
-      const filePath = join(dir, 'oracle-advisor', 'routing.json');
-      if (!existsSync(filePath)) return { table: null, status: 'table_absent' };
-      try {
-        const content = readFileSync(filePath, 'utf8');
-        const json = JSON.parse(content);
-        const val = validateRouting(json);
-        if (!val.valid) {
-          if (!notifiedSessions.has(sessionId)) {
-            notifiedSessions.add(sessionId);
-            ctx?.ui?.notify?.(`oracle-advisor: invalid routing.json (${val.error}), using legacy dispatch`, 'warning');
-          }
-          return { table: null, status: 'table_invalid' };
-        }
-        return { table: json, status: 'valid' };
-      } catch (err) {
-        if (!notifiedSessions.has(sessionId)) {
-          notifiedSessions.add(sessionId);
-          ctx?.ui?.notify?.(`oracle-advisor: invalid routing.json (${err.message}), using legacy dispatch`, 'warning');
-        }
-        return { table: null, status: 'table_invalid' };
-      }
-    }
   function base(request_id, kind, job) {
     return {
       job_id: job?.job_id ?? null, job_epoch: job?.job_epoch ?? null,
@@ -157,8 +145,11 @@ export function registerConsultTool(pi, runtime, {
   function refuse(status, request_id, kind, job) {
     const admittedRecord = ledger.request(request_id);
     const advisor = admittedRecord?.advisor ?? null;
+    const reason = status === 'backoff_cooldown' ? status : null;
+    if (reason) status = 'unavailable';
     const record = {
       ...base(request_id, kind, job), status, advisor,
+      ...(reason ? { reason, released: true } : {}),
       consult_purpose: admittedRecord?.consult_purpose ?? null,
       advisor_profile: advisor?.profile ?? null,
       advisor_source: advisor?.source ?? null,
@@ -168,10 +159,16 @@ export function registerConsultTool(pi, runtime, {
       task_nature: advisor?.nature ?? null,
       auto_run_id: job?.auto?.run_id ?? null,
     };
+    const text = {
+      oracle_not_readonly: 'oracle_not_readonly; no oracle started',
+      cap_exhausted: 'oracle cap_exhausted; stop requesting advice for this slot.',
+      backoff_cooldown: 'oracle unavailable; wait five tool turns after the last dispatch.',
+    }[reason ?? status] ?? `oracle ${status}`;
     const response = result({
       status, calls_remaining: record.calls_remaining, path: null, analysis_path: null, analysis_chars: 0,
+      ...(reason ? { reason } : {}),
       consult_purpose: record.consult_purpose,
-    }, status === 'oracle_not_readonly' ? 'oracle_not_readonly; no oracle started' : `oracle ${status}`);
+    }, text);
     // Session identity guards are fail-inert, including receipts.
     if (!['child_session_refused', 'session_not_ready'].includes(status)) {
       append('consult_finished', { ...record, response }, job);
@@ -203,85 +200,95 @@ export function registerConsultTool(pi, runtime, {
       progress_revision: job.progress_revision,
       failure_key: failure?.key ?? null, failure_class: failure?.error_class ?? null,
       failure_call_id: failure?.tool_call_id ?? null,
-      failure_digest: failure ? createHash('sha256').update(failure.key).digest('hex') : null,
+      failure_digest: admittedRecord?.failure_digest ?? null,
     };
     operation.record = record;
     const session = ctx.sessionManager;
-    const { session_id, session_file, admission_entry_id } = operation;
+    const { session_id, session_file } = operation;
     let reservation_entry_id;
     let analysis = '';
-    // One guard owns every live phase, including the protocol's internal awaits.
-    // Abort finalization uses provenance, not dispatch eligibility: an old-epoch
-    // reservation still belongs to this request and must be refunded.
-    function checkpoint(stage) {
-      if (!operation.terminal && stage !== 'abort') onCheckpoint?.(stage);
-      const policy = !operation.terminal && stage !== 'reserve' ? effectiveOracleTools(ctx.cwd) : null;
+    // Branch I/O can suspend. Never let it strand a cancelled reservation, or
+    // substitute an unrelated leaf (including a concurrent busy refusal).
+    async function refreshAuthorization(stage) {
+      if (signal.aborted) return;
+      const branch = await Promise.race([readBranch(session, { full: true }), operation.stopped.promise]);
+      if (!branch) return;
+      const admitting = stage === 'reserve';
+      const type = admitting ? 'consult_admitted' : 'consult_reserved';
+      const anchor = admitting ? operation.admission_entry_id : reservation_entry_id;
+      const entry = branch.findLast(item => item?.customType === 'oracle-advisor' &&
+        item.data?.type === type && item.data.request_id === request_id &&
+        item.data.job_id === job.job_id && item.data.job_epoch === job.job_epoch);
+      if (!entry?.id || (anchor != null && entry.id !== anchor)) operation.status ??= 'stale_reservation';
+      else if (admitting) operation.admission_entry_id = entry.id;
+      else reservation_entry_id = entry.id;
+    }
+    // Always check in the caller's continuation, not before an await. Dispatch,
+    // protocol checkpoints and terminal publication must stay synchronous.
+    function assertCurrent(stage) {
+      if (operation.terminal) return;
+      onCheckpoint?.(stage);
+      const policy = stage !== 'reserve' ? effectiveOracleTools(ctx.cwd) : null;
       const current = ledger.jobFacts;
       const consult = ledger.request(request_id);
-      const branch = session.getBranch();
-      const sameSession = session.getSessionId() === session_id && session.getSessionFile() === session_file;
-      const onBranch = sameSession && branch.some(entry => entry.id === (reservation_entry_id ?? admission_entry_id));
-      const attached = !!reservation_entry_id && onBranch && current?.job_id === job.job_id &&
-        consult?.job_epoch === job.job_epoch;
-      // A committed result is immutable; only its synchronous receipt/return
-      // remains. Cancellation can no longer find a non-terminal operation.
-      if (operation.terminal && !operation.status) return { current, consult, attached };
+      const sameSession = session === ctx.sessionManager && session.getSessionId() === session_id &&
+        session.getSessionFile() === session_file && operation.generation === runtime.generation;
       const expected = operation.phase === 'reserved' ? 'reserved' :
         operation.phase === 'admitted' ? 'admitted' : 'running';
-      const invalid = attached && ['cancelled', 'interrupted'].includes(consult.status)
+      const invalid = ['cancelled', 'interrupted'].includes(consult?.status)
         ? consult.status : operation.status ?? (signal.aborted ? 'cancelled' :
-          runtime.getSessionStatus() !== 'lead' || !onBranch ||
+          runtime.getSessionStatus() !== 'lead' || !sameSession || pending !== operation ||
           current?.job_id !== job.job_id || current.job_epoch !== job.job_epoch ||
           consult?.status !== expected ? 'stale_reservation' :
           current.status !== 'active' ? 'cancelled' :
           policy && !policy.readonly ? 'oracle_not_readonly' : null);
       operation.status ??= invalid;
-      if (stage === 'abort') return { current, consult, attached };
       if (operation.status) {
         operation.controller.abort();
         throw Object.assign(new Error(operation.status), { code: operation.status, consult_abort: true });
       }
-      return { current, consult, attached };
     }
     try {
-      checkpoint('reserve');
+      await refreshAuthorization('reserve');
+      assertCurrent('reserve');
       append('consult_reserved', record, job);
-      reservation_entry_id = session.getBranch().findLast(entry =>
-        entry.customType === 'oracle-advisor' && entry.data.type === 'consult_reserved' &&
-        entry.data.request_id === request_id)?.id;
       operation.phase = 'reserved';
-      checkpoint('dossier');
+      await refreshAuthorization('dossier');
+      assertCurrent('dossier');
       const dossier = await Promise.race([buildDossier(pi, {
         cwd: ctx.cwd, job, kind: args.kind, trigger: record.trigger,
-        question: args.question, claims: args.claims, checkpoint,
+        question: args.question, claims: args.claims, checkpoint: assertCurrent,
         failure: failure ? { operation_key: failure.key, error_excerpts: failure.error_excerpts ?? [] } : null,
       }), operation.stopped.promise]);
-      checkpoint('dossier_ready');
-      checkpoint('start');
+      assertCurrent('dossier_ready');
+      await refreshAuthorization('start');
+      assertCurrent('start');
       append('consult_started', { request_id, started_at: new Date(started).toISOString() }, job);
       operation.phase = 'running';
-      checkpoint('transport');
+      await refreshAuthorization('transport');
+      assertCurrent('transport');
       const transportResult = await runtime.transport.consult({
-        ctx, request_id, signal, advisor, prompt: buildOraclePrompt(dossier),
+        ctx, request_id, signal, advisor, fence: operation.fence, prompt: buildOraclePrompt(dossier),
         isConsult: true,
         beforeDispatch: () => {
-          checkpoint('dispatch');
+          assertCurrent('dispatch');
           append('consult_dispatched', { request_id }, job);
         },
       });
       const { answer, task: _task, ...accounting } = transportResult;
       Object.assign(record, accounting);
       if (record.status === 'cancelled') record.reason = transportResult.reason ?? record.reason ?? null;
-      checkpoint('transport_ready');
+      assertCurrent('transport_ready');
       if (record.status === 'answered') {
         const parsed = parseVerdict(answer, { seed: job.seed, provider_stop_reason: record.provider_stop_reason });
         operation.phase = 'persisting';
-        checkpoint('advice');
+        await refreshAuthorization('advice');
+        assertCurrent('advice');
         const saved = await saveAdvice(parsed, {
           agentDir: agentDir(), job_id: job.job_id, request_id: artifactId(request_id),
-          engine_delivers_completion: record.engine_delivers_completion, checkpoint,
+          engine_delivers_completion: record.engine_delivers_completion, checkpoint: assertCurrent,
         });
-        checkpoint('advice_ready');
+        assertCurrent('advice_ready');
         const { analysis: _analysis, advice: _advice, ...metadata } = saved;
         Object.assign(record, metadata);
         analysis = parsed.analysis;
@@ -292,7 +299,8 @@ export function registerConsultTool(pi, runtime, {
           `${job.job_id}-redirect-${createHash('sha256').update(request_id).digest('hex').slice(0, 16)}`;
       }
       operation.phase = 'publishing';
-      checkpoint('publish');
+      await refreshAuthorization('publish');
+      assertCurrent('publish');
       record.latency_ms ??= Math.max(0, now() - started);
       const events = record.verdict ? [{
         type: 'verdict_recorded', job_id: job.job_id, job_epoch: job.job_epoch,
@@ -309,13 +317,11 @@ export function registerConsultTool(pi, runtime, {
       const response = deliver(record, analysis);
       append('consult_finished', { ...record, events, response }, job);
       const terminal = ledger.request(request_id);
-      receipt(terminal, 'consult', () => checkpoint('publish'));
-      checkpoint('publish');
+      receipt(terminal);
       return terminal.response;
     } catch (error) {
       if (operation.terminal) throw error;
-      checkpoint('abort');
-      record.status = operation.status ?? (['timed_out', 'cancelled', 'quota'].includes(error.code)
+      record.status = operation.status ?? (['timed_out', 'cancelled', 'quota', 'oracle_dead'].includes(error?.code)
         ? error.code : 'unavailable');
       if (record.status === 'cancelled') record.reason = operation.reason ?? null;
       record.latency_ms = Math.max(0, now() - started);
@@ -326,15 +332,14 @@ export function registerConsultTool(pi, runtime, {
       operation.terminal = true;
       const previous = ledger.request(request_id);
       if (previous && !consultPending(previous)) {
-        receipt(previous, 'consult',
-          () => checkpoint('abort'));
+        receipt(previous);
         return previous.response ?? deliver(previous);
       }
+      if (!previous?.dispatched) record.released = true;
       const response = deliver(record);
       append('consult_finished', { ...record, response }, job);
       const terminal = ledger.request(request_id);
-      receipt(terminal, 'consult', () => checkpoint('abort'));
-      checkpoint('abort');
+      receipt(terminal);
       return terminal.response;
     }
   }
@@ -348,7 +353,7 @@ export function registerConsultTool(pi, runtime, {
     for (const consult of ledger.effectCandidates(data)) {
       if (consultPending(consult)) continue;
       const effect = {};
-      const failure = data.state?.predecessor;
+      const failure = data.state?.predecessor ?? (data.v === 2 ? job.trigger_state?.predecessor : undefined);
       if (consult.same_failure_recurred_after === null && consult.failure_key) {
         if (data.type === 'job_ended') effect.same_failure_recurred_after = false;
         else if (failure?.outcome === 'failure' && failure.key === consult.failure_key &&
@@ -389,7 +394,7 @@ export function registerConsultTool(pi, runtime, {
   runtime.registerTool({
     name: 'oracle_consult', label: 'Consult oracle',
     description: 'Request read-only advice for work or completion in an active oracle job. ' +
-      'Optionally pick the advisor (claude or gpt) that suits the question; omit it to use the routing table.',
+      'Optionally pick the advisor (claude, gpt, gemini, neon, or astra); omit it to use the routing table.',
     parameters: {
       type: 'object', properties: {
         kind: { type: 'string', enum: ['work', 'completion'] },
@@ -413,17 +418,31 @@ export function registerConsultTool(pi, runtime, {
         pending || runtime.transport.running ? 'busy' :
           remaining(job) <= 0 || slot === 'work' && job.counters.work >= WORK_CONSULTS ? 'cap_exhausted' : null;
       let advisor = null;
+      let failureDigest = null;
+      const turn = job?.trigger_state?.nudger_tool_turn ?? 0;
+      // Only one consult can dispatch at a time. Canonical requests survive
+      // rebuild, so admission order also orders dispatches, even within one
+      // tool turn. Older entries have only their turn, not a sequence.
+      const history = refusal ? [] : Object.values(ledger.state.requests)
+        .filter(request => request.job_id === job.job_id && request.job_epoch === job.job_epoch)
+        .sort((a, b) => (a.admission_sequence ?? 0) - (b.admission_sequence ?? 0) ||
+          (a.nudger_tool_turn ?? 0) - (b.nudger_tool_turn ?? 0));
+      if (coolingDown(history, turn)) refusal = 'backoff_cooldown';
       if (refusal === null) {
         const sessionId = ctx?.sessionManager?.getSessionId?.();
-        const { table, status } = loadRoutingTable(sessionId, ctx);
+        const { table, status } = loadEffectiveRoutingTable({ agentDir: agentDir(), sessionId, ctx, notified: notifiedSessions });
         const mainFamily = familyOf(ctx?.model?.id);
         const driverInfo = getDriver ? getDriver(ctx) : null;
         const driver = driverInfo?.agentId ?? (typeof driverInfo === 'string' ? driverInfo : null);
         const nature = getNature ? getNature(sessionId, args.kind) : null;
-        const pick = Object.hasOwn(args, 'advisor') ? pickedProfile(table, args.advisor) : undefined;
-        const resolved = pick ? {
-          profile: pick, model: table.profiles[pick].model, source: 'main_pick', reason: `main:${args.advisor}`,
-        } : resolveAdvisor({ kind: args.kind, mainFamily, driver, nature, table });
+        const pick = Object.hasOwn(args, 'advisor') ? pickProfileForAdvisor(table, args.advisor) : undefined;
+        const failure = job.trigger_state?.predecessor;
+        if (failure?.outcome === 'failure') failureDigest = createHash('sha256').update(failure.key).digest('hex');
+        const escalation = args.kind === 'work' && pick === undefined
+          ? recurrentDigest(history, table, failureDigest) : null;
+        const resolved = resolveAdvisor({ kind: args.kind, mainFamily, mainModel: ctx?.model?.id,
+          driver, nature, mainPick: args.advisor, escalation: Boolean(escalation), table });
+        if (resolved.source === 'escalation') failureDigest = escalation;
         if (pick === null) refusal = 'advisor_unavailable';
         else advisor = {
           profile: resolved.profile ?? null,
@@ -440,6 +459,8 @@ export function registerConsultTool(pi, runtime, {
       // Refused identities are durable too, but never reserve a slot.
       if (!previous) append('consult_admitted', {
         ...base(request_id, args?.kind, job), status: 'admitted', slot: refusal ? null : slot, advisor,
+        ...(refusal ? {} : { admission_sequence: (history.at(-1)?.admission_sequence ?? 0) + 1 }),
+        failure_digest: failureDigest, nudger_tool_turn: turn,
         consult_purpose: valid ? args.purpose ?? null : null,
       }, job);
       if (refusal) return refuse(refusal, request_id, args?.kind, job);
@@ -447,12 +468,13 @@ export function registerConsultTool(pi, runtime, {
       const current = { request_id, controller, ctx, phase: 'admitted', stopped: Promise.withResolvers(),
         signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
         session_id: ctx.sessionManager.getSessionId(), session_file: ctx.sessionManager.getSessionFile(),
-        admission_entry_id: ctx.sessionManager.getBranch().at(-1)?.id };
+        generation: runtime.generation, fence: {},
+        admission_entry_id: typeof ctx.sessionManager.getLeafId === 'function' ? leafIdOf(ctx.sessionManager) : null };
       const onAbort = () => {
         current.stopped.resolve(null);
         const admitted = ledger.request(current.request_id);
         const taskId = admitted?.oracle_task_id;
-        const paused = isTaskFencedOrPaused(current.ctx, taskId);
+        const paused = admitted?.dispatched && isTaskFencedOrPausedSync(current.ctx, taskId, current.fence);
         runtime.consult.invalidate(current.status ?? 'cancelled', paused ? 'paused_by_stop' : current.reason);
       };
       current.signal.addEventListener('abort', onAbort, { once: true });

@@ -2,9 +2,88 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createLedger, initialState, reduceEntry, replayLedger, consultUsage } from '../src/ledger.mjs';
 import { createFakePi } from './helpers/fake-pi.mjs';
+import { applyTriggerDelta, triggerDelta } from '../src/triggers.mjs';
 
 const entry = data => ({ type: 'custom', customType: 'oracle-advisor', data });
 const opened = { type: 'job_opened', job_id: 'J1', job_epoch: 1 };
+
+test('unchanged legacy admissions and blank v2 IDs do not write or invalidate the detector', () => {
+  const fake = createFakePi();
+  const ledger = createLedger(fake.pi);
+  ledger.append(opened);
+  const legacy = { type: 'trigger_state_recorded', v: 1, state: { nudger_tool_turn: 2 },
+    event: { type: 'tool_call', toolName: 'bash', toolCallId: 'same' } };
+  ledger.append(legacy);
+  const before = [ledger.triggerRevision, fake.entries.length, ledger.state];
+  ledger.append(legacy);
+  assert.deepEqual([ledger.triggerRevision, fake.entries.length, ledger.state], before);
+  ledger.append({ type: legacy.type, ...triggerDelta({ ...legacy.event, toolCallId: '   ' }) });
+  assert.deepEqual([ledger.triggerRevision, fake.entries.length, ledger.state], before);
+  ledger.append({ ...legacy, state: { nudger_tool_turn: 3 } });
+  assert.equal(ledger.triggerState.nudger_tool_turn, 3);
+});
+
+test('live and cold v2 rows follow the shared delta reducer even with stale checkpoint summaries', () => {
+  const fake = createFakePi();
+  const ledger = createLedger(fake.pi);
+  ledger.append(opened);
+  let expected;
+  for (const delta of [
+    triggerDelta({ type: 'todo_state', phases: [{ tasks: [{ status: 'pending' }] }] }),
+    triggerDelta({ type: 'tool_call', toolName: 'edit', toolCallId: 'edit' }),
+    { ...triggerDelta({ type: 'tool_result', toolCallId: 'edit', isError: false }, {}, { nudger_tool_turn: 3 }),
+      checkpoint: { progress_revision: 0, todo_progress: { total: 0, open: 0, completed: 0, final_wave_open: 0 } } },
+  ]) {
+    expected = applyTriggerDelta(expected, delta);
+    ledger.append({ type: 'trigger_state_recorded', delta });
+    assert.deepEqual(ledger.triggerState, expected);
+    assert.deepEqual(replayLedger(fake.entries).job.trigger_state, expected);
+  }
+  assert.equal(ledger.jobFacts.progress_revision, 1);
+});
+
+test('v1 snapshots and event summaries resume with atomic v2 progress and recurrence', () => {
+  const fake = createFakePi();
+  const ledger = createLedger(fake.pi);
+  const legacy = { active: true, calls: {}, progress_revision: 7, predecessor: null };
+  const record = row => ledger.append({ type: 'trigger_state_recorded', ...row });
+  ledger.append(opened);
+  ledger.append({ type: 'progress_recorded', revision: 7 });
+  record({ v: 1, state: legacy });
+  assert.deepEqual(ledger.triggerState, legacy);
+  record({ v: 1, event: { type: 'tool_call', toolName: 'bash', toolCallId: 'old', operation_key: 'K' },
+    state: { nudger_tool_turn: 4 } });
+  ledger.append({ type: 'consult_finished', request_id: 'prior', kind: 'work', status: 'answered',
+    failure_key: 'K', same_failure_recurred_after: null });
+  const effects = [];
+  ledger.subscribe(row => {
+    for (const candidate of ledger.effectCandidates(row)) effects.push([candidate.request_id, row.state.predecessor.tool_call_id]);
+  });
+  const result = triggerDelta({ type: 'tool_result', toolCallId: 'old', structuredContent: { exit_code: 1 } });
+  record(result);
+  assert.equal(ledger.jobFacts.progress_revision, 8);
+  assert.equal(ledger.triggerState.nudger_tool_turn, 4);
+  assert.deepEqual(effects, [['prior', 'old']]);
+  const before = [fake.entries.length, ledger.triggerRevision];
+  record(result);
+  ledger.rebuild(fake.entries);
+  assert.deepEqual([fake.entries.length, ledger.triggerRevision], before);
+  assert.deepEqual(replayLedger(fake.entries), ledger.state);
+});
+
+test('rebuild projects only selected branch todo facts, including a list predating job open', () => {
+  const ledger = createLedger(createFakePi().pi);
+  const todo = status => ({ type: 'custom', customType: 'senpi.todo-state',
+    data: { phases: [{ tasks: [{ status }] }] } });
+  const branch = [todo('pending'), entry(opened)];
+  const all = [...branch, todo('completed')];
+  ledger.rebuild(branch, all);
+  assert.equal(ledger.triggerState.todo_progress.open, 1);
+  assert.deepEqual(replayLedger(branch), ledger.state);
+  ledger.rebuild(all);
+  assert.equal(ledger.triggerState.todo_progress.open, 0);
+  assert.equal(ledger.triggerState.positive_progress_revision, 1);
+});
 
 test('R5 purpose projection supplies null for historical responses without changing history', () => {
   const fake = createFakePi();

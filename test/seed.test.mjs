@@ -70,6 +70,50 @@ for (const name of ['seed-ouroboros-1', 'seed-ouroboros-2']) {
   });
 }
 
+test('an async full branch restores generator provenance lost to compaction', async t => {
+  const f = await setup(t);
+  f.ctx.sessionManager.getFullBranch = async () => [{ type: 'message', message: {
+    role: 'toolResult', toolName: 'ouroboros_generate_seed', content: [{ type: 'text', text: skill }],
+  } }];
+  const result = await f.bind(other);
+  assert.equal(status(result), 'seed_bound');
+  assert.equal(result.details.source, 'tool_result');
+  assert.equal(f.runtime.ledger.state.job.seed.text, skill);
+});
+
+test('unavailable history never falls back to supplied YAML or changes the pin', async t => {
+  const f = await setup(t);
+  await f.bind(skill);
+  const before = f.runtime.ledger.state;
+  for (const read of [() => null, async () => ({}), async () => { throw new Error('offline'); }]) {
+    f.ctx.sessionManager.getFullBranch = read;
+    assert.equal(status(await f.bind(other)), 'branch_unavailable');
+    assert.deepEqual(f.runtime.ledger.state, before);
+  }
+});
+
+for (const [event, expected] of [
+  [{ type: 'stop_opened', stop_id: 'S1' }, 'stop_held'],
+  [{ type: 'job_paused', by: 'owner' }, 'no_active_job'],
+  [{ type: 'job_opened', job_id: 'J2' }, 'stale_job'],
+  [{ type: 'seed_bound', seed: parseSeed(fixture('seed-handwritten-structured')) }, 'stale_job'],
+]) {
+  test(`Seed refuses a pending bind after ${event.type}`, async t => {
+    const f = await setup(t);
+    await f.bind(skill);
+    const wait = Promise.withResolvers();
+    f.ctx.sessionManager.getBranch = () => wait.promise;
+    const pending = f.bind(other);
+    f.runtime.ledger.append({ job_id: 'J1', ...event });
+    const before = f.runtime.ledger.state;
+    const writes = f.calls.appendEntry.length;
+    wait.resolve([]);
+    assert.equal(status(await pending), expected);
+    assert.deepEqual(f.runtime.ledger.state, before);
+    assert.equal(f.calls.appendEntry.length, writes);
+  });
+}
+
 test('verifier bare-CR reproduction returns seed_invalid without replacing the prior binding or epoch', async t => {
   const good = 'goal: Keep the previous scope\nacceptance_criteria:\n  - Existing criterion\n';
   const bad = 'goal: Changed scope\nacceptance_criteria:\n  - text: Changed criterion\n    id: R\rInjected\n';

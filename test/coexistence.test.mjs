@@ -56,7 +56,15 @@ for (const order of ['briefing-first', 'advisor-first']) {
       assert.match(prompt.systemPrompt, /ORACLE STOP/);
       assert.match(prompt.systemPrompt, /oracle_consult/);
       await dispatch(fake, 'tool_call', {
-        type: 'tool_call', toolName: 'brief', toolCallId: 'brief-1', input: {},
+        type: 'tool_call', toolName: 'brief', toolCallId: 'brief-in-progress', input: { status: 'in_progress' },
+      });
+      const nonTerminal = await dispatch(fake, 'tool_result', {
+        type: 'tool_result', toolName: 'brief', toolCallId: 'brief-in-progress', isError: false,
+        content: [{ type: 'text', text: 'in progress brief' }], details: { briefing: true }, structuredContent: { original: true },
+      });
+      assert.equal(nonTerminal.content.some(part => /oracle_consult/.test(part.text)), false);
+      await dispatch(fake, 'tool_call', {
+        type: 'tool_call', toolName: 'brief', toolCallId: 'brief-1', input: { status: 'done' },
       });
       const details = { briefing: true }, structuredContent = { original: true };
       const brief = await dispatch(fake, 'tool_result', {

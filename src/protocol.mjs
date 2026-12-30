@@ -17,7 +17,7 @@ const project = (records, fields) => records.map(record => Object.fromEntries(
  */
 export async function buildDossier(pi, { cwd, job, kind, trigger, question, claims = [], failure, checkpoint }) {
   const commands = [
-    ['status', '--porcelain', '--', '.'],
+    ['status', '--porcelain', '--untracked-files=no', '--', '.'],
     ['diff', '--stat', '--', '.'],
   ];
   const results = await Promise.all(commands.map(async args => {

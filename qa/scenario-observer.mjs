@@ -25,11 +25,14 @@ export function observeScenario(pi, emit, { getRuntime } = {}) {
       }
     });
   };
-  pi.on('session_start', (_event, ctx) => emit('evidence', {
-    kind: 'session_start',
-    entries: ctx.sessionManager.getBranch().filter(entry =>
-      entry.type === 'custom' && entry.customType === 'oracle-advisor').map(entry => entry.data),
-  }));
+  pi.on('session_start', async (_event, ctx) => {
+    const branch = await Promise.resolve(ctx.sessionManager.getBranch());
+    emit('evidence', {
+      kind: 'session_start',
+      entries: branch.filter(entry =>
+        entry.type === 'custom' && entry.customType === 'oracle-advisor').map(entry => entry.data),
+    });
+  });
   pi.on('tool_call', (event, ctx) => {
     emit('evidence', {
       kind: 'attempt', call_id: event.toolCallId, name: event.toolName,

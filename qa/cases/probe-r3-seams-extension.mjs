@@ -69,7 +69,7 @@ export default function probeR3SeamsExtension(pi) {
     });
     // P4: check getBranch()
     if (!event?.preview && ctx?.sessionManager) {
-      const branch = ctx.sessionManager.getBranch?.() ?? [];
+      const branch = await Promise.resolve(ctx.sessionManager.getBranch?.() ?? []);
       const primaryAgentEntries = branch.filter(e => e.customType === 'primary-agent/v1' || e.type === 'primary-agent/v1');
       emit('p4_branch_check', {
         entriesCount: primaryAgentEntries.length,

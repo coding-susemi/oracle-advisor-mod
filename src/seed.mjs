@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { openStops } from './ledger.mjs';
+import { readBranch } from './session-branch.mjs';
 
 const invalid = message => Object.assign(new Error(message), { code: 'seed_invalid' });
 const mapping = /^([A-Za-z_][A-Za-z0-9_-]*):(?: +(.*)|$)$/;
@@ -151,12 +152,37 @@ export function registerSeedTool(pi, runtime) {
         }, { triggerTurn: false });
         return { content: [{ type: 'text', text }], details, structuredContent: details };
       };
-      const job = runtime.ledger.state.job;
-      if (job?.status !== 'active') return show('no_active_job', 'Seed not bound: no active oracle job.');
-      if (openStops(job).length || ['HELD', 'HALTED'].includes(job.gate_state)) {
-        return show('stop_held', 'Seed not bound: resolve the oracle STOP before changing scope.');
+      const refusal = job => {
+        if (job?.status !== 'active') return show('no_active_job', 'Seed not bound: no active oracle job.');
+        if (openStops(job).length || ['HELD', 'HALTED'].includes(job.gate_state)) {
+          return show('stop_held', 'Seed not bound: resolve the oracle STOP before changing scope.');
+        }
+      };
+      const initial = runtime.ledger.state.job;
+      const blocked = refusal(initial);
+      if (blocked) return blocked;
+      const sm = ctx.sessionManager;
+      const sessionId = sm?.getSessionId?.();
+      const generation = runtime.generation;
+      let branch;
+      try {
+        const pending = readBranch(sm, { full: true });
+        branch = typeof pending?.then === 'function' ? await pending : pending;
+      } catch (error) {
+        if (error?.code !== 'branch_unavailable') throw error;
+        return show('branch_unavailable', 'Seed not bound: session history unavailable.');
       }
-      const generated = generatedSeed(ctx.sessionManager.getBranch());
+      const job = runtime.ledger.state.job;
+      const interrupted = refusal(job);
+      if (interrupted) return interrupted;
+      // First binds and provenance upgrades do not advance the epoch.
+      if (runtime.getSessionStatus() !== 'lead' || generation !== runtime.generation ||
+          sm !== ctx.sessionManager || sessionId !== sm.getSessionId?.() ||
+          job.job_id !== initial.job_id || job.job_epoch !== initial.job_epoch ||
+          job.seed?.hash !== initial.seed?.hash || job.seed?.source !== initial.seed?.source) {
+        return show('stale_job', 'Seed not bound: oracle job or scope changed.');
+      }
+      const generated = generatedSeed(branch);
       let seed;
       try {
         seed = { ...parseSeed(generated ? generated.text : args?.seed_yaml),

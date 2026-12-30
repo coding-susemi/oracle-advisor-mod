@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createLedger, replayLedger } from '../src/ledger.mjs';
 import { RECEIPT_FIELDS } from '../src/contracts.mjs';
 import { registerConsultTool } from '../src/consult.mjs';
+import { loadDefaultRouting } from '../src/seams.mjs';
 import { registerStopGate } from '../src/stop-gate.mjs';
 import { createFakePi } from './helpers/fake-pi.mjs';
 import { probeReservedConsult } from './helpers/consult-reservation-probe.mjs';
@@ -136,16 +137,247 @@ function setup(t, { outcome, status = 'lead', active = true } = {}) {
   return { ...fake, ledger, runtime, calls, invoke, receipts, cwd, agentDir };
 }
 
+for (const full of [true, false]) {
+  test(`async ${full ? 'getFullBranch' : 'getBranch'} keeps admission synchronous and answers once`, async t => {
+    const s = setup(t);
+    const sm = s.ctx.sessionManager;
+    sm.getBranch = async () => full ? [] : structuredClone(s.entries);
+    if (full) sm.getFullBranch = async () => structuredClone(s.entries);
+    const first = s.invoke('async');
+    assert.equal(s.ledger.request('async').status, 'admitted');
+    assert.equal(s.invoke('async'), first);
+    assert.equal((await first).details.verdict, 'CONTINUE');
+    assert.equal(s.ledger.hasPendingConsult, false);
+    assert.equal(s.calls.length, 1);
+    assert.equal(s.receipts().length, 1);
+  });
+}
+
+for (const failure of ['rejected', 'malformed', 'abort', 'wrong-epoch']) {
+  test(`async authorization ${failure} finishes once and refunds the slot`, { timeout: 5000 }, async t => {
+    const s = setup(t);
+    const sm = s.ctx.sessionManager;
+    const waiting = Promise.withResolvers(), release = Promise.withResolvers();
+    sm.getFullBranch = async () => {
+      const branch = structuredClone(s.entries);
+      if (failure === 'wrong-epoch') {
+        branch.find(entry => entry.data.type === 'consult_admitted').data.job_epoch++;
+        return branch;
+      }
+      if (s.ledger.request('blocked').status !== 'reserved') return branch;
+      if (failure === 'rejected') throw new Error('history offline');
+      if (failure === 'malformed') return { entries: branch };
+      waiting.resolve();
+      return release.promise;
+    };
+    const pending = s.invoke('blocked');
+    try {
+      if (failure === 'abort') {
+        assert.equal(await Promise.race([waiting.promise, pending]), undefined);
+        s.runtime.consult.cancel(s.ctx);
+      }
+      const response = await pending;
+      assert.equal(response.details.status, failure === 'abort' ? 'cancelled' :
+        failure === 'wrong-epoch' ? 'stale_reservation' : 'unavailable');
+      assert.equal(response.details.calls_remaining, 4);
+      assert.equal(s.ledger.hasPendingConsult, false);
+      assert.equal(s.entries.filter(entry => entry.data.type === 'consult_finished').length, 1);
+      assert.equal(s.receipts().length, 1);
+      assert.equal(s.calls.length, 0);
+      delete sm.getFullBranch;
+      assert.equal((await s.invoke('next')).details.status, 'answered');
+    } finally { release.resolve([]); }
+  });
+}
+
 test('three work slots leave the fourth for completion, then refuse with no oracle call', async t => {
   const s = setup(t);
   for (let n = 1; n <= 3; n++) assert.equal((await s.invoke(`w${n}`)).details.status, 'answered');
-  assert.equal((await s.invoke('w4')).details.status, 'cap_exhausted');
+  const refused = await s.invoke('w4');
+  assert.equal(refused.details.status, 'cap_exhausted');
+  assert.match(refused.content[0].text, /^[^\r\n]*\bstop\b[^\r\n]*$/i);
+  s.ledger.rebuild(s.entries);
+  assert.deepEqual(s.invoke('w4'), refused);
+  assert.equal(s.ledger.request('w4').slot, null);
+  assert.equal(s.receipts().filter(row => row.status === 'cap_exhausted').length, 1);
   assert.equal((await s.invoke('c1', 'completion')).details.calls_remaining, 0);
   assert.equal((await s.invoke('c2', 'completion')).details.status, 'cap_exhausted');
   assert.equal(s.calls.length, 4);
   assert.deepEqual(s.ledger.state.job.counters, {
     consults: 4, work: 3, completion: 1, nudges: 0, failure_nudges: 0,
   });
+});
+
+test('rejected admission read is not consumed by a speculative leaf lookup', async t => {
+  const s = setup(t);
+  let reads = 0;
+  s.ctx.sessionManager.getBranch = async () => {
+    if (++reads === 1) throw new Error('unavailable admission');
+    return s.entries;
+  };
+  const result = await s.invoke('once');
+  assert.equal(result.details.status, 'unavailable');
+  assert.equal(result.details.calls_remaining, 4);
+  assert.equal(s.calls.length, 0);
+  assert.equal(s.ledger.hasPendingConsult, false);
+});
+
+test('history failure after a paid answer withholds the verdict but retains the native charge', async t => {
+  const s = setup(t);
+  s.ctx.sessionManager.getFullBranch = async () => {
+    if (s.calls.length) throw new Error('history lost');
+    return s.entries;
+  };
+  const result = await s.invoke('paid');
+  assert.equal(result.details.status, 'unavailable');
+  assert.equal(result.details.calls_remaining, 3);
+  assert.equal(s.ledger.request('paid').model_called, true);
+  assert.equal(s.ledger.state.job.verdicts.length, 0);
+  assert.equal(s.ledger.hasPendingConsult, false);
+  assert.equal(s.receipts().length, 1);
+});
+
+for (const status of ['unavailable', 'quota', 'oracle_dead']) {
+  test(`two dispatched ${status} results suppress new calls for five tool turns across reload`, async t => {
+    const s = setup(t, { outcome: { status, model_called: status !== 'unavailable' } });
+    const turn = nudger_tool_turn => s.ledger.append({ type: 'trigger_state_recorded', state: { nudger_tool_turn } });
+    turn(10);
+    await s.invoke('one');
+    await s.invoke('invalid', 'other');
+    turn(13);
+    const second = await s.invoke('two');
+    s.ledger.rebuild(s.entries);
+    for (const n of [13, 17]) {
+      turn(n);
+      const id = `cooling-${n}`;
+      const response = await s.invoke(id);
+      assert.equal(response.details.status, 'unavailable');
+      assert.equal(response.details.reason, 'backoff_cooldown');
+      assert.equal(response.details.calls_remaining, second.details.calls_remaining);
+      assert.equal(s.ledger.request(id).dispatched, false);
+      assert.equal(s.ledger.request(id).counted, false);
+      assert.equal(s.calls.length, 2);
+    }
+    turn(18);
+    await s.invoke('resumed');
+    assert.equal(s.calls.length, 3);
+  });
+}
+
+for (const turns of [[1, 2, 3], [3, 3, 3]]) {
+  test(`cooldown follows dispatch order, not numeric request IDs, at turns ${turns}`, async t => {
+    const s = setup(t, { outcome: ({ request_id }) => request_id === 'old'
+      ? { status: 'answered', model_called: true, answer } : { status: 'unavailable', model_called: false } });
+    for (const [index, id] of ['old', '1', '2'].entries()) {
+      s.ledger.append({ type: 'trigger_state_recorded', state: { nudger_tool_turn: turns[index] } });
+      await s.invoke(id);
+    }
+    const snapshot = structuredClone(s.entries);
+    assert.equal((await s.invoke('live')).details.reason, 'backoff_cooldown');
+    assert.equal(s.calls.length, 3);
+    const cold = setup(t, { active: false });
+    cold.entries.push(...snapshot);
+    cold.ledger.rebuild(cold.entries);
+    assert.equal((await cold.invoke('cold')).details.reason, 'backoff_cooldown');
+    assert.equal(cold.calls.length, 0);
+    assert.equal(cold.ledger.request('cold').counted, false);
+  });
+}
+
+test('a numeric request ID that breaks a failure streak prevents a false cooldown', async t => {
+  const s = setup(t, { outcome: ({ request_id }) => request_id === '1'
+    ? { status: 'answered', model_called: true, answer } : { status: 'unavailable', model_called: false } });
+  for (const id of ['old', '1', 'new']) await s.invoke(id);
+  s.ledger.rebuild(s.entries);
+  await s.invoke('allowed');
+  assert.equal(s.calls.length, 4);
+});
+
+test('a different dispatched outcome breaks the unavailable streak', async t => {
+  const statuses = ['unavailable', 'quota', 'unavailable', 'answered'];
+  const s = setup(t, { outcome: () => ({ status: statuses.shift(), model_called: false, answer }) });
+  for (let n = 0; n < 3; n++) await s.invoke(`try-${n}`);
+  assert.equal((await s.invoke('end')).details.status, 'answered');
+  assert.equal(s.calls.length, 4);
+});
+
+function routingFixture(t, options) {
+  const s = setup(t, options);
+  const dir = join(s.agentDir, 'oracle-advisor');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'routing.v2.json'), JSON.stringify(loadDefaultRouting()));
+  s.ctx.model = { id: 'gpt-6-astra' };
+  s.failure = (tool_call_id, key = 'build') => s.ledger.append({ type: 'trigger_state_recorded',
+    state: { predecessor: { outcome: 'failure', key, error_class: 'exit:1', tool_call_id } } });
+  return s;
+}
+
+test('recurrent work escalates once per digest even across reloads', async t => {
+  const s = routingFixture(t);
+  for (const id of ['first', 'again', 'third']) {
+    s.failure(id);
+    s.ledger.rebuild(s.entries);
+    await s.invoke(id);
+  }
+  assert.deepEqual(s.calls.map(call => [call.advisor.profile, call.advisor.source]), [
+    ['claude', 'by_family'], ['astra-xhigh', 'escalation'], ['claude', 'by_family'],
+  ]);
+  assert.equal(s.ledger.request('again').advisor.model, loadDefaultRouting().profiles['astra-xhigh'].model);
+});
+
+test('explicit picks take priority over recurrence and do not spend the escalation', async t => {
+  const s = routingFixture(t);
+  s.failure('before');
+  await s.invoke('first', 'work', { advisor: 'gemini' });
+  s.failure('after');
+  await s.invoke('picked', 'work', { advisor: 'neon' });
+  await s.invoke('review', 'completion', { advisor: 'astra' });
+  await s.invoke('again');
+  assert.deepEqual(s.calls.map(call => [call.advisor.profile, call.advisor.source]), [
+    ['neon', 'main_pick'], ['neon', 'main_pick'], ['astra-xhigh', 'main_pick'], ['astra-xhigh', 'escalation'],
+  ]);
+});
+
+test('a refunded escalation is available for a later explicit work request, never completion', async t => {
+  const s = routingFixture(t, { outcome: ({ request_id }) => request_id === 'free'
+    ? { status: 'unavailable', model_called: false } : { status: 'answered', model_called: true, answer } });
+  s.failure('first');
+  await s.invoke('first');
+  s.failure('second');
+  await s.invoke('free');
+  s.ledger.rebuild(s.entries);
+  await s.invoke('completion', 'completion');
+  await s.invoke('retry');
+  assert.deepEqual(s.calls.map(call => call.advisor.source), ['by_family', 'escalation', 'by_family', 'escalation']);
+});
+
+test('recurrence for a different digest does not escalate the current failure', async t => {
+  const s = routingFixture(t);
+  s.failure('before');
+  await s.invoke('first');
+  s.failure('after');
+  s.failure('other', 'test');
+  await s.invoke('next');
+  assert.equal(s.calls[1].advisor.profile, 'claude');
+});
+
+test('a recorded recurrence survives a cleared predecessor but not a Seed epoch change', async t => {
+  const s = routingFixture(t, { outcome: ({ request_id }) => request_id === 'escalated'
+    ? { status: 'unavailable', model_called: false } : { status: 'answered', model_called: true, answer } });
+  s.failure('before');
+  await s.invoke('first');
+  s.failure('after');
+  const digest = s.ledger.request('first').failure_digest;
+  assert.equal(s.ledger.request('first').same_failure_recurred_after, true);
+  s.ledger.append({ type: 'trigger_state_recorded', state: { predecessor: null } });
+  s.ledger.rebuild(s.entries);
+  await s.invoke('escalated');
+  assert.equal(s.ledger.request('escalated').advisor_source, 'escalation');
+  assert.equal(s.ledger.request('escalated').failure_digest, digest);
+  s.ledger.append({ type: 'seed_bound', job_id: 'J1', job_epoch: 2, seed: { hash: 'changed' } });
+  s.failure('new-job');
+  await s.invoke('after-seed');
+  assert.equal(s.ledger.request('after-seed').advisor_profile, 'claude');
 });
 
 test('completion can spend unused work slots after its reserved slot', async t => {

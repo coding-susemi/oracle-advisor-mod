@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, lstat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, lstat, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import {
   buildDossier, buildOraclePrompt, parseVerdict, saveAdvice,
@@ -40,7 +41,7 @@ test('dossier has only scoped sections, unverified main input, prior decisions, 
     failure: { operation_key: 'check-key', error_excerpts: ['old', 'first', 'second'] },
   });
   assert.deepEqual(pi.calls, [
-    { command: 'git', args: ['--no-optional-locks', 'status', '--porcelain', '--', '.'], config: { cwd: options.cwd } },
+    { command: 'git', args: ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=no', '--', '.'], config: { cwd: options.cwd } },
     { command: 'git', args: ['--no-optional-locks', 'diff', '--stat', '--', '.'], config: { cwd: options.cwd } },
   ]);
   assert.equal(dossier.job_id, 'J1');
@@ -58,6 +59,23 @@ test('dossier has only scoped sections, unverified main input, prior decisions, 
   assert.equal(dossier.text.includes('DO NOT READ'), false);
   assert.ok(dossier.text.includes(seed.sha256));
   assert.equal(typeof buildOraclePrompt(dossier), 'string');
+});
+
+test('real Git dossier omits untracked files but reports tracked edits', async t => {
+  const cwd = await mkdtemp(join(process.cwd(), '.omo-protocol-test-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const git = args => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
+  git(['init', '--quiet']);
+  await writeFile(join(cwd, 'tracked.txt'), 'original');
+  git(['add', '--', 'tracked.txt']);
+  await writeFile(join(cwd, 'tracked.txt'), 'edited');
+  await writeFile(join(cwd, 'private.txt'), 'untracked');
+  assert.match(git(['status', '--porcelain', '--untracked-files=all']), /\?\? private\.txt/);
+  const dossier = await buildDossier({
+    exec: (_command, args) => ({ code: 0, stdout: git(args), stderr: '' }),
+  }, { ...options, cwd });
+  assert.equal(dossier.git.status.trimEnd(), 'AM tracked.txt');
+  assert.match(dossier.git.diff_stat, /tracked\.txt/);
 });
 
 test('git and failure excerpts have independent character caps without splitting surrogate pairs', async () => {

@@ -28,7 +28,8 @@ export async function probeInterleavedAccounting({
   const tasks = new Map(), dispatches = new Map(), expected = new Map();
   const waits = [], replays = [], steps = [], captures = [], teardownResults = [];
   let selected = [], runtime, pending, before, original, delivered = false, first, output, rejectedCleanup = false;
-  let snapshotListener, armedTeardown = false, injectedTeardown = false;
+  const snapshotListeners = new Set();
+  let armedTeardown = false, injectedTeardown = false;
   const flag = typeof modelCalled === 'boolean' ? modelCalled : undefined;
   const paid = flag ?? (kind === 'quota' || kind === 'error' && withId);
   const fake = createFakePi({ cwd, executeTool: async (name, args) => {
@@ -67,10 +68,13 @@ export async function probeInterleavedAccounting({
         task_id: 'owned-refusal', status: 'completed',
         residency_state: teardown === 'retire' ? 'resident' : 'persisted_only',
       });
-      if (teardown) snapshotListener?.({
-        name: 'omo.task.updated', data: { parent_session_id: 'fake-session',
-          tasks: [{ ...tasks.get('owned-refusal'), description: args.description, agent_type: 'oracle' }] },
-      });
+      if (teardown) {
+        const payload = {
+          name: 'omo.task.updated', data: { parent_session_id: 'fake-session',
+            tasks: [{ ...tasks.get('owned-refusal'), description: args.description, agent_type: 'oracle' }] },
+        };
+        for (const listener of snapshotListeners) listener(payload);
+      }
       return { result: { details }, isError: true };
     }
     const task = { task_id: `owned-${id}`, status: 'completed', residency_state: 'persisted_only',
@@ -79,13 +83,13 @@ export async function probeInterleavedAccounting({
     return { result: { details: task }, isError: false };
   } });
   fake.pi.events = { on(_channel, listener) {
-    snapshotListener = listener;
+    snapshotListeners.add(listener);
     return () => {
+      snapshotListeners.delete(listener);
       if (armedTeardown && teardown === 'dispose' && teardownReject && !injectedTeardown) {
         injectedTeardown = true;
         throw Object.assign(new Error('subscription disposal rejected'), { code: 'quota', model_called: !flag });
       }
-      snapshotListener = undefined;
     };
   } };
   fake.pi.exec = async () => ({ code: 0, stdout: '', stderr: '' });

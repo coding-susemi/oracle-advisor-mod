@@ -56,7 +56,7 @@ describe('auto-atlas trigger', () => {
   it('opens at session ready only for Atlas without an execution command', async () => {
     for (const agentId of ['atlas', 'sisyphus', 'hephaestus', 'other']) {
       const { fake, ledger, autoAtlas } = setup({ entries: [driverEntry(agentId)] });
-      autoAtlas.noteSessionReady(fake.ctx);
+      await autoAtlas.noteSessionReady(fake.ctx);
       assert.equal(ledger.state.job?.status ?? null, agentId === 'atlas' ? 'active' : null, agentId);
       await fake.emit('before_agent_start', {});
       assert.equal(fake.calls.appendEntry.filter(([, d]) => d.type === 'job_opened').length,
@@ -66,11 +66,73 @@ describe('auto-atlas trigger', () => {
 
   it('opens on the first Atlas turn when identity arrives after session ready', async () => {
     const { fake, ledger, autoAtlas } = setup();
-    autoAtlas.noteSessionReady(fake.ctx);
+    await autoAtlas.noteSessionReady(fake.ctx);
     fake.entries.push(driverEntry('atlas'));
     await fake.emit('before_agent_start', {});
     assert.equal(ledger.state.job.status, 'active');
     assert.equal(ledger.state.job.auto.trigger, 'atlas_session_start');
+  });
+
+  it('uses full or supplied history at readiness and full history on subsequent turns', async () => {
+    for (const supplied of [true, false]) {
+      const { fake, ledger, autoAtlas } = setup();
+      const branch = [driverEntry('atlas')];
+      if (!supplied) fake.ctx.sessionManager.getFullBranch = async () => branch;
+      await autoAtlas.noteSessionReady(fake.ctx, supplied ? branch : undefined);
+      assert.equal(ledger.state.job?.auto.trigger, 'atlas_session_start');
+      fake.ctx.sessionManager.getFullBranch = async () => branch;
+      await fake.emit('input', userInput('/ulw-execute'));
+      await fake.emit('before_agent_start');
+      assert.equal(ledger.state.job.status, 'active');
+      assert.equal(ledger.state.job.job_id, 'J1');
+    }
+  });
+
+  it('unavailable full history cannot open or pause an Atlas job', async () => {
+    for (const read of [() => null, async () => ({}), async () => { throw new Error('offline'); }]) {
+      const { fake, ledger, autoAtlas } = setup({ entries: [driverEntry('atlas')] });
+      fake.ctx.sessionManager.getFullBranch = read;
+      await autoAtlas.noteSessionReady(fake.ctx);
+      assert.equal(ledger.state.job, null);
+      ledger.append({ type: 'job_opened', job_id: 'J1', auto: { run_id: 'existing' } });
+      fake.entries.push(driverEntry('sisyphus'));
+      await fake.emit('before_agent_start');
+      assert.equal(ledger.state.job.status, 'active');
+    }
+  });
+
+  it('discards readiness when generation, session or owner state changes during the read', async () => {
+    for (const change of ['generation', 'session', 'lead', 'owner', 'plan']) {
+      const { fake, ledger, runtime, autoAtlas } = setup();
+      const wait = Promise.withResolvers();
+      fake.ctx.sessionManager.getBranch = () => wait.promise;
+      const ready = autoAtlas.noteSessionReady(fake.ctx);
+      if (change === 'generation') runtime.generation = 2;
+      if (change === 'lead') runtime.getSessionStatus = () => 'inactive';
+      if (change === 'session') fake.ctx.sessionManager.getSessionId = () => 'another';
+      if (change === 'plan') await fake.emit('input', userInput('/ulw-plan'));
+      if (change === 'owner') {
+        ledger.append({ type: 'job_opened', job_id: 'J1' });
+        ledger.append({ type: 'job_paused', job_id: 'J1', by: 'owner' });
+      }
+      const before = ledger.state;
+      wait.resolve([driverEntry('atlas')]);
+      await ready;
+      assert.deepEqual(ledger.state, before, change);
+    }
+  });
+
+  it('a late non-Atlas turn cannot pause a newer Atlas decision', async () => {
+    const { fake, ledger, autoAtlas } = setup({ entries: [driverEntry('atlas')] });
+    await autoAtlas.noteSessionReady(fake.ctx);
+    const wait = Promise.withResolvers();
+    fake.ctx.sessionManager.getBranch = () => wait.promise;
+    const earlier = fake.emit('before_agent_start');
+    fake.ctx.sessionManager.getBranch = () => fake.entries;
+    await fake.emit('before_agent_start');
+    wait.resolve([driverEntry('sisyphus')]);
+    await earlier;
+    assert.equal(ledger.state.job.status, 'active');
   });
 
   it('opens exactly one auto job on the next atlas turn after /ulw-execute', async () => {
@@ -512,7 +574,7 @@ describe('auto-atlas run rules', () => {
     // Emit task before job open so nature records it
     await fake.emit('tool_call', { toolName: 'task', toolCallId: 't1', input: { category: 'visual-engineering', prompt: 'test' } });
     const { getNature } = await import('../src/nature.mjs');
-    assert.equal(getNature('lead-1', 'completion'), 'design');
+    assert.equal(getNature('lead-1', 'completion'), 'visual_ui_3d');
 
     // Now trigger auto job open; noteJobOpen should be called setting jobOpen horizon
     await fake.emit('input', userInput('/ulw-execute'));

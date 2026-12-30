@@ -11,6 +11,7 @@ import { registerAutoAtlas } from './auto-atlas.mjs';
 import { registerStopGate } from './stop-gate.mjs';
 import { registerNudger } from './nudger.mjs';
 import { registerStatusHub } from './status-hub.mjs';
+import { readBranch, readEntries } from './session-branch.mjs';
 
 export const REGISTRATION_KEY = Symbol.for('omo.oracle-advisor.v1');
 
@@ -56,9 +57,11 @@ export default function extension(pi) {
   registration.liveGenerations++;
   const ledger = createLedger(pi);
   let identity = 'unknown';
+  let sessionGeneration = 0;
   const runtime = {
     generation, ledger,
     getSessionStatus,
+    getGeneration: () => sessionGeneration,
     registerTool(definition) {
       pi.registerTool({
         ...definition,
@@ -98,24 +101,40 @@ export default function extension(pi) {
   const autoAtlas = registerAutoAtlas(pi, runtime);
   registerStopGate(pi, runtime);
   registerNudger(pi, runtime);
-  const rebuild = async (ctx, branchSwitch = false) => {
+  const rebuild = async (ctx, branchSwitch = false, opGeneration = sessionGeneration) => {
+    const isActive = () => isCurrent() && opGeneration === sessionGeneration;
     const previousJob = ledger.state.job;
     runtime.consult.invalidate(branchSwitch ? 'stale_reservation' : 'interrupted');
     // Reconstruct before cleanup can suspend or fail. Each continuation reads
     // the selected path again, never reinstating the abandoned branch's state.
     let path;
-    const refresh = () => {
-      const branch = ctx.sessionManager.getBranch();
-      const entries = ctx.sessionManager.getEntries();
+    let latestBranch = null;
+    const refresh = async () => {
+      let branch;
+      let entries;
+      try {
+        [branch, entries] = await Promise.all([
+          readBranch(ctx.sessionManager, { full: true }),
+          readEntries(ctx.sessionManager),
+        ]);
+      } catch (error) {
+        if (!isActive()) return false;
+        throw error;
+      }
+      if (!isActive()) return false;
+      latestBranch = branch;
       const selected = [branch.length, branch.at(-1)?.id, entries.length, entries.at(-1)?.id];
       if (!path || selected.some((value, index) => value !== path[index])) {
         ledger.rebuild(branch, entries);
+        nature?.restore?.(branch, ctx, { branchSwitch });
         // rebuild may append an interruption; a subsequent refresh must see it.
         path = selected;
       }
+      return true;
     };
-    refresh();
+    if (!await refresh()) return null;
     const failed = (phase, error) => {
+      if (!isActive()) return;
       ledger.append({ type: 'transport_failed', phase, status: 'unavailable',
         code: error.code ?? 'native_error' });
       pi.sendMessage({
@@ -127,10 +146,14 @@ export default function extension(pi) {
       if (branchSwitch) await runtime.transport.branchSwitch(ctx, previousJob);
       else if (runtime.transport.running) await runtime.transport.cancel();
     } catch (error) { failed('rebuild_cancel', error); }
-    refresh();
+    if (!isActive()) return null;
+    if (!await refresh()) return null;
     try { await runtime.transport.restore(ctx); }
     catch (error) { failed('rebuild_restore', error); }
-    finally { refresh(); }
+    finally {
+      if (isActive()) await refresh();
+    }
+    return isActive() ? latestBranch : null;
   };
   pi.on('session_start', async (event, ctx) => {
     if (!isCurrent()) return;
@@ -141,17 +164,21 @@ export default function extension(pi) {
         return;
       }
     }
+    const opGeneration = ++sessionGeneration;
     nature?.noteSessionStart?.(event, ctx);
     autoAtlas?.noteSessionStart?.(event);
-    await rebuild(ctx);
-    autoAtlas?.noteSessionReady?.(ctx);
+    const branch = await rebuild(ctx, false, opGeneration);
+    if (!isCurrent() || opGeneration !== sessionGeneration) return;
+    await autoAtlas?.noteSessionReady?.(ctx, branch);
   });
-  pi.on('session_tree', async (event, ctx) => {
+  pi.on('session_tree', async (_event, ctx) => {
     if (getSessionStatus() !== 'lead') return;
-    await rebuild(ctx, true);
+    const opGeneration = ++sessionGeneration;
+    await rebuild(ctx, true, opGeneration);
   });
   pi.on('session_shutdown', async (_event, ctx) => {
     if (getSessionStatus() !== 'lead') return;
+    ++sessionGeneration;
     runtime.consult.invalidate('interrupted');
     try { await runtime.transport.shutdown(ctx); }
     finally { release(); }

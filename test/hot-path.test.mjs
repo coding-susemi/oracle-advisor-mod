@@ -7,8 +7,8 @@ test('tool hook cost stays bounded after executed consult refusals', async t => 
   const f = callCostFixture();
   t.after(f.close);
   const pair = async id => {
-    await f.call(id, 'bash', { command: 'owned-cost-check' });
-    await f.result(id, 'bash', { exit_code: 0 });
+    await f.call(id, 'bash', { command: `owned-cost-check-${id}` });
+    await f.result(id, 'bash', { exit_code: 1 });
   };
   const measure = async prefix => {
     const start = performance.now();
@@ -49,8 +49,8 @@ test('task progress event cost stays bounded with ten and fifty tasks active and
 test('tool hook cost stays bounded after retained tool history', async t => {
   const f = callCostFixture();
   t.after(f.close);
-  await f.call('template', 'read', { path: 'fixture.mjs' });
-  await f.result('template', 'read', { exit_code: 0 });
+  await f.call('template', 'bash', { command: 'node --test fixture.mjs' });
+  await f.result('template', 'bash', { exit_code: 1 });
   const seed = f.ledger.triggerState;
   const template = seed.calls.template;
   const measure = async (history, phase) => {
@@ -59,13 +59,13 @@ test('tool hook cost stays bounded after retained tool history', async t => {
     f.ledger.append({ type: 'trigger_state_recorded', job_id: 'J1',
       state: { ...seed, calls } }, { snapshot: false });
     for (let i = 0; i < 50; i++) {
-      await f.call(`${phase}-warm-${i}`, 'read', { path: 'fixture.mjs' });
-      await f.result(`${phase}-warm-${i}`, 'read', { exit_code: 0 });
+      await f.call(`${phase}-warm-${i}`, 'bash', { command: `echo ${phase}-warm-${i}` });
+      await f.result(`${phase}-warm-${i}`, 'bash', { exit_code: 1 });
     }
     const start = performance.now();
     for (let i = 0; i < 100; i++) {
-      await f.call(`${phase}-${i}`, 'read', { path: 'fixture.mjs' });
-      await f.result(`${phase}-${i}`, 'read', { exit_code: 0 });
+      await f.call(`${phase}-${i}`, 'bash', { command: `echo ${phase}-${i}` });
+      await f.result(`${phase}-${i}`, 'bash', { exit_code: 1 });
     }
     return (performance.now() - start) / 100;
   };

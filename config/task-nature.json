@@ -1,1 +1,53 @@
-{"v":1,"design":{"categories":["visual-engineering"],"skills":["visual-qa"]},"lowlevel":{"categories":[],"skills":["debugging"]}}
+{
+  "v": 2,
+  "visual_ui_3d": {
+    "categories": [
+      "visual-engineering"
+    ],
+    "skills": [
+      "visual-qa",
+      "frontend",
+      "super-stitch",
+      "formframe-3d",
+      "subculture-3d-harness",
+      "motion-graphics-recipes",
+      "ui-visual-qa-dual-oracle"
+    ]
+  },
+  "lowlevel_debug": {
+    "categories": [],
+    "skills": [
+      "debugging",
+      "reverse-engineering",
+      "reverse-engineer-anything",
+      "fast-anything",
+      "fast-optimize",
+      "fast-port",
+      "windows-hang-vs-crash-triage",
+      "native-binary-version-diff",
+      "game-asi-ingame-triage"
+    ]
+  },
+  "architecture_plan": {
+    "categories": [
+      "unspecified-high",
+      "ultrabrain"
+    ],
+    "skills": [
+      "ulw-plan",
+      "hyperplan",
+      "roadmap-review",
+      "refactor"
+    ]
+  },
+  "code_spec_review": {
+    "categories": [
+      "deep"
+    ],
+    "skills": [
+      "review-work",
+      "remove-ai-slops",
+      "programming"
+    ]
+  }
+}

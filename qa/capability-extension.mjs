@@ -53,8 +53,9 @@ export default function capabilityProbe(pi) {
     providerHooks.push(entry);
     emit('provider_hook', entry);
   });
-  function persistedCompletions(context) {
-    return context.sessionManager.getBranch().filter(entry =>
+  async function persistedCompletions(context) {
+    const branch = await Promise.resolve(context.sessionManager.getBranch());
+    return branch.filter(entry =>
       entry.type === 'custom_message' && (entry.customType === 'senpi-task.completion' ||
         (entry.customType === 'omo-senpi:wake' && Array.isArray(entry.details) &&
           entry.details.some(part => part.customType === 'senpi-task.completion')))).map(entry => ({
@@ -63,8 +64,8 @@ export default function capabilityProbe(pi) {
   }
   pi.on('session_start', (_event, context) => { ctx = context; emit('ready', { session_id: ctx.sessionManager.getSessionId() }); });
   pi.rpc.handle('oracle.probe.retire', async () => retire(ctx));
-  pi.rpc.handle('oracle.probe.status', () => ({ snapshots, nested, completions, providerHooks, owned: [...owned],
-    records: [...owned].map(readRecord), persisted_completions: persistedCompletions(ctx) }));
+  pi.rpc.handle('oracle.probe.status', async () => ({ snapshots, nested, completions, providerHooks, owned: [...owned],
+    records: [...owned].map(readRecord), persisted_completions: await persistedCompletions(ctx) }));
 
   function subscribe(predicate, label, timeoutMs = 12000) {
     let listener;

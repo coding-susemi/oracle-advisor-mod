@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { readBranch } from './session-branch.mjs';
 
 // Measured by todo 2 on Senpi 2026.10.16 / omo-ai 5.1.34. Snapshot
 // availability does not qualify live residency: branch on live_residency.
@@ -14,42 +15,61 @@ const epoch = task => task?.notification?.run_epoch ?? task?.run_epoch;
 const retired = task => terminal(task) && !retained(task) &&
   (task.absent || ['persisted_only', 'disposed', 'released', 'none'].includes(task.residency_state));
 const textOf = result => (result?.content ?? []).filter(part => part.type === 'text').map(part => part.text).join('\n');
-export function isTaskFencedOrPaused(ctx, taskId) {
-  if (!ctx) return false;
-  try {
-    if (typeof ctx.getPauseState === 'function') {
-      const state = ctx.getPauseState();
-      if (state && Array.isArray(state.holds)) {
-        return state.holds.some(h =>
-          h && typeof h === 'object' && (h.kind === 'session_hold' || (taskId && h.kind === 'run_fence' && (h.data?.runRef?.id === taskId || h.key === `run_fence:task:${taskId}`)))
-        );
-      }
+function heldOnBranch(branch, taskId) {
+  const holds = new Set();
+  for (const entry of branch) {
+    if (entry?.type !== 'custom' || entry.customType !== 'session-hold') continue;
+    const d = entry.data;
+    if (d?.op === 'add' && typeof d.key === 'string') holds.add(d.key);
+    if (d?.op === 'release') {
+      if (Array.isArray(d.keys)) for (const key of d.keys) holds.delete(key);
+      holds.delete(d.key);
     }
-  } catch {}
-  try {
-    const branch = ctx.sessionManager?.getBranch?.() ?? [];
-    const activeHolds = new Set();
-    for (let i = 0; i < branch.length; i++) {
-      const entry = branch[i];
-      if (entry?.type === 'custom' && entry.customType === 'session-hold') {
-        const d = entry.data;
-        if (d?.op === 'add' && d.key) {
-          activeHolds.add(d.key);
-        } else if (d?.op === 'release') {
-          if (Array.isArray(d.keys)) {
-            for (const k of d.keys) activeHolds.delete(k);
-          }
-          if (d.key) activeHolds.delete(d.key);
-        }
-      }
-    }
-    for (const key of activeHolds) {
-      if (key.startsWith('session_hold') || key === 'session_hold') return true;
-      if (taskId && (key === `run_fence:task:${taskId}` || key.startsWith(`run_fence:task:${taskId}:`))) return true;
-    }
-  } catch {}
-  return false;
+  }
+  return [...holds].some(key => key.startsWith('session_hold') ||
+    !!taskId && (key === `run_fence:task:${taskId}` || key.startsWith(`run_fence:task:${taskId}:`)));
 }
+
+function heldByState(state, taskId) {
+  return state.holds.some(h => h?.kind === 'session_hold' || !!taskId && h?.kind === 'run_fence' &&
+    (h.data?.runRef?.id === taskId || h.key === `run_fence:task:${taskId}`));
+}
+
+// One abort generation owns the read. An id can arrive later than the abort,
+// so retain the snapshot rather than a decision about the as-yet unknown id.
+export function isTaskFencedOrPausedSync(ctx, taskId, fence = {}) {
+  if (!Object.hasOwn(fence, 'pauseState')) {
+    try {
+      const state = ctx?.getPauseState?.();
+      fence.pauseState = typeof state?.then === 'function' ? Promise.resolve(state).catch(() => null) : state;
+    } catch { fence.pauseState = null; }
+  }
+  if (Array.isArray(fence.pauseState?.holds)) return heldByState(fence.pauseState, taskId);
+  if (fence.pauseState instanceof Promise) return false;
+  try {
+    if (!fence.branch) {
+      const branch = readBranch(ctx?.sessionManager);
+      fence.branch = Array.isArray(branch) ? branch : branch.catch(() => []);
+    }
+    return Array.isArray(fence.branch) && heldOnBranch(fence.branch, taskId);
+  } catch (error) {
+    if (error.code !== 'branch_unavailable') throw error;
+    return false;
+  }
+}
+
+export async function isTaskFencedOrPausedAsync(ctx, taskId, fence = {}) {
+  if (isTaskFencedOrPausedSync(ctx, taskId, fence)) return true;
+  if (fence.pauseState instanceof Promise) {
+    fence.pauseState = await fence.pauseState;
+    if (isTaskFencedOrPausedSync(ctx, taskId, fence)) return true;
+  }
+  if (!fence.branch || Array.isArray(fence.branch)) return false;
+  fence.branch = await fence.branch;
+  return heldOnBranch(fence.branch, taskId);
+}
+
+export { isTaskFencedOrPausedSync as isTaskFencedOrPaused };
 
 export function nativeResult(outcome) {
   return { ...(outcome?.result ?? outcome), isError: outcome?.isError ?? outcome?.result?.isError ?? false };
@@ -245,11 +265,9 @@ export function createTransport(pi, { ledger, decision = TRANSPORT_DECISION, now
     return results;
   }
   function retireStopped(run) {
-    if (!run.stopStatus || !run.id || run.retirement) return;
+    if (!run.stopStatus || !run.id || run.fenceDecision) return;
     const task = snapshots.get(run.id);
-    const isPaused = task?.status === 'paused' || !!task?.run_pause || run.stopReason === 'paused_by_stop' ||
-      isTaskFencedOrPaused(run.ctx, run.id);
-    if (terminal(task) || isPaused) {
+    if (terminal(task) || task?.run_pause || run.stopReason === 'paused_by_stop') {
       run.controller.abort();
       return;
     }
@@ -258,9 +276,19 @@ export function createTransport(pi, { ledger, decision = TRANSPORT_DECISION, now
     // Native terminal parking refuses cancelled records. Retire the running
     // task first; only then abort its foreground wait. This also handles an id
     // learned from a snapshot after owner cancellation has already arrived.
-    run.retirement = retire(run.ctx, run.stopStatus, [run.id])
-      .catch(error => { run.retirementError = error; })
-      .finally(() => run.controller.abort());
+    run.fenceDecision = isTaskFencedOrPausedAsync(run.ctx, run.id, run.fence)
+      .then(paused => {
+        const current = snapshots.get(run.id);
+        if (paused || current?.status === 'paused' || current?.run_pause) run.stopReason = 'paused_by_stop';
+        if (run.stopReason === 'paused_by_stop' || terminal(current)) {
+          // No retirement started: settlement still owns terminal release.
+          run.controller.abort();
+          return;
+        }
+        run.retirement = retire(run.ctx, run.stopStatus, [run.id])
+          .catch(error => { run.retirementError = error; })
+          .finally(() => run.controller.abort());
+      });
   }
   function stop(status = 'cancelled', reason = undefined) {
     if (!active) return false;
@@ -371,7 +399,7 @@ export function createTransport(pi, { ledger, decision = TRANSPORT_DECISION, now
   async function execute(run) {
     const outerAbort = () => {
       if (active === run) {
-        const isPaused = isTaskFencedOrPaused(run.ctx, run.id);
+        const isPaused = isTaskFencedOrPausedSync(run.ctx, run.id, run.fence);
         stop('cancelled', isPaused ? 'paused_by_stop' : undefined);
       }
     };
@@ -383,7 +411,7 @@ export function createTransport(pi, { ledger, decision = TRANSPORT_DECISION, now
         request_id: run.request_id, started_at: new Date(run.started).toISOString(),
       });
       if (run.signal?.aborted) {
-        const isPaused = isTaskFencedOrPaused(run.ctx, run.id);
+        const isPaused = await isTaskFencedOrPausedAsync(run.ctx, run.id, run.fence);
         stop('cancelled', isPaused ? 'paused_by_stop' : undefined);
       }
       if (run.stopStatus) return {
@@ -411,6 +439,7 @@ export function createTransport(pi, { ledger, decision = TRANSPORT_DECISION, now
         }
         if (!run.stopStatus) result = await dispatch(run, 'fresh_fallback');
       }
+      if (run.fenceDecision) await run.fenceDecision;
       if (run.stopStatus) result = {
         ...result,
         status: run.stopStatus,
@@ -419,7 +448,8 @@ export function createTransport(pi, { ledger, decision = TRANSPORT_DECISION, now
       };
       const task = run.id ? snapshots.get(run.id) : undefined;
       const isPaused = (run.stopStatus === 'cancelled' || result?.status === 'cancelled') &&
-        (task?.status === 'paused' || !!task?.run_pause || run.stopReason === 'paused_by_stop' || isTaskFencedOrPaused(run.ctx, run.id));
+        (task?.status === 'paused' || !!task?.run_pause || run.stopReason === 'paused_by_stop' ||
+          await isTaskFencedOrPausedAsync(run.ctx, run.id, run.fence));
       if (!isPaused && run.stopStatus && run.id && decision.abort_propagates && !run.engineDelivers &&
           !terminal(snapshots.get(run.id))) {
         // Foreground abort propagation may finish asynchronously. After native
@@ -460,7 +490,7 @@ export function createTransport(pi, { ledger, decision = TRANSPORT_DECISION, now
       lifecycle(run.request_id, 'cleanup', 'fulfilled');
       return {
         ...result, task: undefined, path: run.path ?? 'spawn', oracle_task_id: run.id ?? null,
-        ...(run.stopReason || isPaused ? { reason: run.stopReason ?? result.reason ?? 'paused_by_stop' } : {}),
+        ...(run.stopReason || isPaused ? { reason: run.stopReason ?? 'paused_by_stop' } : {}),
         model_called: ledger.request(run.request_id).model_called,
         oracle_run_epoch: epoch(finalTask) ?? run.runEpoch ?? null, latency_ms: Math.max(0, now() - run.started),
         main_cache_wait_exceeded: Number.isFinite(budget) && now() - run.started > budget * 1000,
@@ -477,9 +507,11 @@ export function createTransport(pi, { ledger, decision = TRANSPORT_DECISION, now
       lifecycle(run.request_id, 'execute', 'rejected', error.code ?? 'native_or_cleanup_rejected');
       // Native rejection is a terminal result, not a rejected cancellation
       // promise. Preserve paid attempts and retire any id learned from snapshots.
+      if (run.fenceDecision) await run.fenceDecision;
       const task = run.id ? snapshots.get(run.id) : undefined;
       const isPaused = (run.stopStatus === 'cancelled' || failed.status === 'cancelled') &&
-        (task?.status === 'paused' || !!task?.run_pause || run.stopReason === 'paused_by_stop' || isTaskFencedOrPaused(run.ctx, run.id));
+        (task?.status === 'paused' || !!task?.run_pause || run.stopReason === 'paused_by_stop' ||
+          await isTaskFencedOrPausedAsync(run.ctx, run.id, run.fence));
       if (run.id && !isPaused) {
         try {
           if (run.retirement) {
@@ -497,7 +529,7 @@ export function createTransport(pi, { ledger, decision = TRANSPORT_DECISION, now
       return {
         ...failed,
         status: run.stopStatus ?? failed.status,
-        ...(run.stopReason || isPaused ? { reason: run.stopReason ?? failed.reason ?? 'paused_by_stop' } : {}),
+        ...(run.stopReason || isPaused ? { reason: run.stopReason ?? 'paused_by_stop' } : {}),
         path: run.path ?? 'spawn',
         model_called: ledger.request(run.request_id).model_called,
         oracle_task_id: run.id ?? null, oracle_run_epoch: run.runEpoch ?? null,
@@ -521,12 +553,12 @@ export function createTransport(pi, { ledger, decision = TRANSPORT_DECISION, now
       return permit.tool_call_id === event.toolCallId;
     },
     get running() { return active ? { request_id: active.request_id, oracle_task_id: active.id, started_at: active.started } : null; },
-    consult({ ctx, request_id, prompt, signal, beforeDispatch, advisor, isConsult = false }) {
+    consult({ ctx, request_id, prompt, signal, beforeDispatch, advisor, isConsult = false, fence = {} }) {
       if (active) return Promise.resolve({ status: 'busy', model_called: false });
       if (getSessionStatus() !== 'lead') return Promise.resolve({ status: 'session_not_ready', model_called: false });
       const job = ledger.state.job;
       if (job?.status !== 'active') return Promise.resolve({ status: 'no_active_job', model_called: false });
-      const run = { ctx, request_id, prompt, signal, beforeDispatch, advisor, isConsult, job, nativeAttempt: 0,
+      const run = { ctx, request_id, prompt, signal, beforeDispatch, advisor, isConsult, job, fence, nativeAttempt: 0,
         started: now(), controller: new AbortController() };
       active = run;
       run.promise = execute(run);

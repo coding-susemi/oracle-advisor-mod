@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { openStops } from './ledger.mjs';
 import { noteJobOpen } from './nature.mjs';
+import { readBranch } from './session-branch.mjs';
 
 // Atlas sessions open automatically; execution commands may start a new run.
 export const AUTO_TRIGGER = Object.freeze({
@@ -57,7 +58,8 @@ export function registerAutoAtlas(pi, runtime) {
     disabledReceipt();
     return { noteSessionStart() {}, noteSessionReady() {} };
   }
-  const { ledger, getSessionStatus } = runtime;
+  const { ledger } = runtime;
+  let revision = 0;
   let run = null; // latest owner /ulw-execute run: { run_id }
   let pending = false; // run still waits for its first Atlas turn
   let restarted = false; // resume or fork: the next turn settles the auto job
@@ -87,6 +89,7 @@ export function registerAutoAtlas(pi, runtime) {
     if (matchesAny(event?.text, AUTO_TRIGGER.commands)) {
       // The opening execution command belongs to the job just opened at startup.
       if (awaitingFirstTurn && openJob()?.auto?.trigger === 'atlas_session_start') return;
+      revision++;
       run = { run_id: randomUUID() };
       pending = true;
       trigger = 'atlas_ulw_execute';
@@ -94,6 +97,8 @@ export function registerAutoAtlas(pi, runtime) {
     }
     // A4: the two end events are plan_request (/ulw-plan) and session_restarted (A1); both end the job and neither pauses it.
     if (matchesAny(event?.text, PLAN_COMMANDS)) {
+      revision++;
+      startup = false;
       const job = openJob();
       if (job?.auto) {
         if (blockedBy(job)) planEnd = true;
@@ -104,20 +109,14 @@ export function registerAutoAtlas(pi, runtime) {
     }
   });
 
-  const beforeStart = (event, ctx) => {
-    if (event?.preview === true) return;
-    if (getSessionStatus() !== 'lead') return;
-    if (startup) {
-      startup = false;
-      // Never auto-create for any identity except the latest valid Atlas entry.
-      // Persisted jobs (including owner-ended jobs) retain owner precedence.
-      if (!ledger.state.job && !run && readSafestAtlasDriver(ctx.sessionManager.getBranch())) {
-        run = { run_id: randomUUID() };
-        pending = true;
-        trigger = 'atlas_session_start';
-      }
-    }
-    let job = openJob();
+  const beforeStart = async (ctx, ready, supplied) => {
+    if (runtime.getSessionStatus() !== 'lead') return;
+    const turn = ++revision;
+    const initial = ledger.state.job;
+    if (ready) {
+      startup = !initial;
+      if (!startup) return;
+    } else awaitingFirstTurn = false;
     if (planEnd) { // A4: deferred end waits until no STOP is open and no consult runs
       const held = openJob();
       if (held && blockedBy(held)) return;
@@ -125,6 +124,36 @@ export function registerAutoAtlas(pi, runtime) {
       planEnd = false;
       return;
     }
+    if (!startup && !run && !restarted && !initial?.auto) return;
+    const sm = ctx.sessionManager;
+    const sessionId = sm?.getSessionId?.();
+    const generation = runtime.generation;
+    let branch = supplied;
+    if (branch === undefined) {
+      try {
+        branch = await readBranch(sm, { full: true });
+      } catch (error) {
+        if (error?.code !== 'branch_unavailable') throw error;
+        return;
+      }
+    }
+    if (turn !== revision || runtime.generation !== generation || runtime.getSessionStatus() !== 'lead' ||
+        sm !== ctx.sessionManager || sessionId !== sm?.getSessionId?.() || !Array.isArray(branch)) return;
+    const current = ledger.state.job;
+    if (current?.job_id !== initial?.job_id || current?.job_epoch !== initial?.job_epoch ||
+        current?.status !== initial?.status || current?.auto?.run_id !== initial?.auto?.run_id) return;
+    const atlas = readSafestAtlasDriver(branch);
+    // If identity is not yet available, the first real turn gets one more look.
+    if (ready && !atlas) return;
+    if (startup) {
+      startup = false;
+      if (!current && !run && atlas) {
+        run = { run_id: randomUUID() };
+        pending = true;
+        trigger = 'atlas_session_start';
+      }
+    }
+    let job = openJob();
     // a reload does NOT re-seed job-open (horizons restart neutral after a reload)
     if (!run && job?.auto?.run_id) {
       // Rebuild the run from the ledger's auto.run_id on session start / reload
@@ -138,9 +167,6 @@ export function registerAutoAtlas(pi, runtime) {
       }
       return;
     }
-    if (getSessionStatus() !== 'lead') return;
-    const atlas = readSafestAtlasDriver(ctx.sessionManager.getBranch());
-    job = openJob();
     if (job && (!job.auto || job.owner_touched)) { // A0, A7
       pending = false;
       restarted = false;
@@ -183,26 +209,23 @@ export function registerAutoAtlas(pi, runtime) {
       type: 'job_opened', job_id, job_epoch: 1, at: new Date().toISOString(),
       auto: { run_id: run.run_id, trigger },
     });
-    const sessionId = ctx?.sessionManager?.getSessionId?.();
+    awaitingFirstTurn = ready && trigger === 'atlas_session_start';
     if (sessionId) noteJobOpen(sessionId);
     notify(ctx, `고문 자동 작업 ${job_id} 시작 (${trigger === 'atlas_session_start' ? 'Atlas 세션 시작' : 'Atlas /ulw-execute'})`);
   };
   pi.on('before_agent_start', (event, ctx) => {
-    beforeStart(event, ctx);
-    if (event?.preview !== true) awaitingFirstTurn = false;
+    if (event?.preview !== true) return beforeStart(ctx, false);
   });
   // Called from the extension's existing session_start handler: an extra
   // handler would shift microtask ordering in the consult reload races.
   return {
     noteSessionStart(event) {
+      revision++;
+      awaitingFirstTurn = false;
       if (RESTART_REASONS.has(event?.reason)) restarted = true;
     },
-    noteSessionReady(ctx) {
-      startup = !ledger.state.job;
-      if (startup && readSafestAtlasDriver(ctx.sessionManager.getBranch())) {
-        beforeStart({}, ctx);
-        awaitingFirstTurn = true;
-      }
+    noteSessionReady(ctx, branch) {
+      return beforeStart(ctx, true, branch);
     },
   };
 }

@@ -985,10 +985,13 @@ test('absent or empty ctx.model.id with valid table gives legacy dispatch withou
 });
 
 const shippedRouting = JSON.parse(readFileSync(new URL('../config/routing.default.json', import.meta.url), 'utf8'));
+const legacyRouting = JSON.parse(readFileSync(new URL('./fixtures/r3-seams/routing-legacy-claude-gpt.json', import.meta.url), 'utf8'));
 
 for (const [pick, nature, model] of [
-  ['claude', 'lowlevel', 'anthropic-subscription/claude-opus-5-5:max'],
-  ['gpt', 'design', 'chatgpt-subscription/gpt-6-astra:high'],
+  ['claude', 'lowlevel_debug', 'dori-google/claude-opus-5-5:high'],
+  ['gpt', 'visual_ui_3d', 'chatgpt-subscription/gpt-6.3-astra:xhigh'],
+  ['gemini', 'visual_ui_3d', 'dori-google/gemini-4-neon:xhigh'],
+  ['gemini', 'lowlevel_debug', 'dori-google/gemini-4-neon:xhigh'],
 ]) {
   test(`advisor pick ${pick} overrides ${nature} routing and records main_pick with the real model`, async t => {
     const s = setup(t, { routing: shippedRouting, modelId: 'gpt-6-astra', nature });
@@ -997,7 +1000,7 @@ for (const [pick, nature, model] of [
     assert.equal(s.taskCalls.length, 1);
     assert.equal(s.taskCalls[0].model, model);
     const rec = s.receipts().at(-1);
-    assert.equal(rec.advisor_profile, pick);
+    assert.equal(rec.advisor_profile, pick === 'gpt' ? 'astra-xhigh' : pick === 'gemini' ? 'neon' : pick);
     assert.equal(rec.advisor_source, 'main_pick');
     assert.equal(rec.advisor_reason, `main:${pick}`);
     assert.equal(rec.model, model);
@@ -1006,21 +1009,72 @@ for (const [pick, nature, model] of [
   });
 }
 
+test('advisor pick gemini works for completion consults and records family gemini', async t => {
+  const s = setup(t, { routing: shippedRouting, modelId: 'claude-opus-5-5', nature: 'neutral' });
+  const response = await s.invoke('pick-comp', 'completion', { advisor: 'gemini' });
+  assert.equal(response.details.status, 'answered');
+  assert.equal(s.taskCalls.length, 1);
+  assert.equal(s.taskCalls[0].model, 'dori-google/gemini-4-neon:xhigh');
+  const rec = s.receipts().at(-1);
+  assert.equal(rec.advisor_profile, 'neon');
+  assert.equal(rec.advisor_source, 'main_pick');
+  assert.equal(rec.advisor_reason, 'main:gemini');
+  assert.equal(rec.model, 'dori-google/gemini-4-neon:xhigh');
+  assert.equal(s.ledger.request('pick-comp').advisor.family, 'gemini');
+});
+
 test('advisor omitted keeps the routing table decision unchanged', async t => {
-  for (const nature of ['design', 'lowlevel']) {
+  for (const nature of ['visual_ui_3d', 'lowlevel_debug']) {
     const s = setup(t, { routing: shippedRouting, modelId: 'gpt-6-astra', nature });
     await s.invoke('none', 'work');
     const rec = s.receipts().at(-1);
     assert.equal(rec.advisor_source, 'by_nature');
-    assert.equal(rec.advisor_profile, nature === 'design' ? 'claude' : 'gpt');
+    assert.equal(rec.advisor_profile, nature === 'visual_ui_3d' ? 'astra-high' : 'astra-xhigh');
     assert.equal(s.taskCalls[0].model, shippedRouting.profiles[rec.advisor_profile].model);
+  }
+  // v1 main_family stays 'other' while v2 by_family routes gemini_pro -> claude/claude (0% default GPT)
+  {
+    const s = setup(t, { routing: shippedRouting, modelId: 'gemini-4-neon', nature: 'neutral' });
+    await s.invoke('auto-work', 'work');
+    await s.invoke('auto-comp', 'completion');
+    const recs = s.receipts();
+    assert.equal(recs[0].main_family, 'other');
+    assert.equal(recs[0].advisor_profile, 'claude');
+    assert.equal(recs[0].advisor_source, 'by_family');
+    assert.equal(recs[1].main_family, 'other');
+    assert.equal(recs[1].advisor_profile, 'claude');
+    assert.equal(recs[1].advisor_source, 'by_family');
   }
 });
 
-for (const [label, routing] of [['unpinned claude profile', defaultRouting], ['absent table', null]]) {
+test('legacy routing table fixture preserves claude/gpt routing and refuses explicit gemini', async t => {
+  const s = setup(t, { routing: legacyRouting, modelId: 'claude-opus-5-5', nature: 'neutral' });
+  const autoRes = await s.invoke('legacy-auto', 'work');
+  assert.equal(autoRes.details.status, 'answered');
+  assert.equal(s.taskCalls[0].model, 'chatgpt-subscription/gpt-6-astra:high');
+
+  const claudePick = await s.invoke('legacy-claude', 'work', { advisor: 'claude' });
+  assert.equal(claudePick.details.status, 'answered');
+  assert.equal(s.taskCalls[1].model, 'anthropic-subscription/claude-opus-5-5:max');
+
+  const geminiPick = await s.invoke('legacy-gemini', 'work', { advisor: 'gemini' });
+  assert.equal(geminiPick.details.status, 'advisor_unavailable');
+  assert.equal(geminiPick.details.calls_remaining, 2);
+  assert.equal(s.taskCalls.length, 2);
+  assert.equal(s.ledger.request('legacy-gemini').advisor, null);
+  assert.equal(s.ledger.request('legacy-gemini').slot, null);
+});
+
+for (const [label, routing, advisor] of [
+  ['unpinned claude profile', defaultRouting, 'claude'],
+  ['absent table', null, 'claude'],
+  ['legacy table without gemini', legacyRouting, 'gemini'],
+  ['unpinned gemini profile', { ...shippedRouting, profiles: { ...shippedRouting.profiles, neon: {} } }, 'gemini'],
+  ['absent table for gemini', null, 'gemini'],
+]) {
   test(`advisor pick that cannot be honoured (${label}) is refused without dispatch, slot or substitution`, async t => {
     const s = setup(t, { routing, modelId: 'gpt-6-astra', nature: 'lowlevel' });
-    const response = await s.invoke('unhonoured', 'work', { advisor: 'claude' });
+    const response = await s.invoke('unhonoured', 'work', { advisor });
     assert.equal(response.details.status, 'advisor_unavailable');
     assert.equal(response.details.calls_remaining, 4);
     assert.equal(s.taskCalls.length, 0);
@@ -1030,7 +1084,7 @@ for (const [label, routing] of [['unpinned claude profile', defaultRouting], ['a
 }
 
 test('advisor pick rejects values outside the closed enum without dispatch', async t => {
-  for (const advisor of ['opus', 'Claude', null, 1]) {
+  for (const advisor of ['opus', 'Claude', 'Gemini', 'gemini-4-neon', null, 1]) {
     const s = setup(t, { routing: shippedRouting, modelId: 'gpt-6-astra' });
     const response = await s.invoke('bad', 'work', { advisor });
     assert.equal(response.details.status, 'invalid_arguments');
@@ -1041,6 +1095,6 @@ test('advisor pick rejects values outside the closed enum without dispatch', asy
 test('advisor pick schema is an optional closed enum', t => {
   const s = setup(t, { routing: shippedRouting });
   const schema = s.fake.tools.get('oracle_consult').parameters;
-  assert.deepEqual(schema.properties.advisor, { type: 'string', enum: ['claude', 'gpt'] });
+  assert.deepEqual(schema.properties.advisor, { type: 'string', enum: ['claude', 'gpt', 'gemini', 'neon', 'astra'] });
   assert.equal(schema.required.includes('advisor'), false);
 });

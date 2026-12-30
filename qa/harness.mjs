@@ -409,13 +409,20 @@ export function hostArgs(host, sandbox, candidate, {
   if (host.launcher) sandbox.env.ORACLE_QA_HOST_LAUNCHER = resolve(host.launcher);
   admitHostRoute(sandbox.env, { main, realOracle });
   if (main === 'real' || realOracle) sandbox.env.ORACLE_QA_MAIN_KEY = mainKey();
+  const sessionFile = join(sandbox.sessionDir, 'owned.jsonl');
+  if (!existsSync(sessionFile)) {
+    mkdirSync(sandbox.sessionDir, { recursive: true });
+    writeFileSync(sessionFile, JSON.stringify({
+      type: 'session', version: 3, id: randomUUID(), timestamp: new Date().toISOString(), cwd: sandbox.workDir,
+    }) + '\n');
+  }
   return [
     host.engine, '--mode', 'rpc', '--offline', '--no-extensions',
     '--no-skills', '--no-prompt-templates', '--no-context-files', '--no-themes',
     '--no-approve', '--no-builtin-tools',
     '--extension', host.plugin, '--extension', mockExtension, '--extension', resolve(candidate),
     ...(main === 'real' ? ['--extension', join(ROOT, 'qa/main-provider.mjs')] : []),
-    '--session-dir', sandbox.sessionDir, '--session', join(sandbox.sessionDir, 'owned.jsonl'),
+    '--session-dir', sandbox.sessionDir, '--session', sessionFile,
     '--provider', main === 'mock' ? 'oracle-qa-mock' : 'ollama',
     '--model', main === 'mock' ? 'main' : 'deepseek-v4.1-flash', '--thinking', 'off',
     '--omo-senpi-memory-disabled', '--omo-senpi-builtin-mcps-disabled',

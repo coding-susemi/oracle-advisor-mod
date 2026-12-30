@@ -1,6 +1,8 @@
+// allow: SIZE_OK — live and cold replay share one canonical ledger state machine.
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import { CONSULT_CAP, LEDGER_ENTRY_TYPE } from './contracts.mjs';
-import { applyTriggerEvent, createTriggerState, reduceTriggers } from './triggers.mjs';
+import { applyTriggerDelta, applyTriggerEvent, createTriggerState, reduceTriggers, triggerDelta } from './triggers.mjs';
 
 export function initialState() {
   return { next_job_number: 1, job: null, requests: {} };
@@ -89,6 +91,7 @@ function requestView(record, usage) {
 
 function project(state) {
   const view = structuredClone(state);
+  delete view.branchTodo;
   const byJob = new Map();
   for (const [id, record] of Object.entries(state.requests)) {
     if (!byJob.has(record.job_id)) byJob.set(record.job_id, {});
@@ -144,11 +147,64 @@ function advanceRequest(requests, data, job) {
   requests[data.request_id] = record;
 }
 
+// The reducer only reads a tool's own call and its parent chain. Keep the
+// immutable input bounded without copying all previously completed calls.
+function deltaWindow(job, event) {
+  const { calls = {}, ...summary } = job.trigger_state ?? {};
+  const selected = new Map();
+  for (const start of [event?.toolCallId, event?.parentToolCallId]) {
+    let id = start;
+    while (id && Object.hasOwn(calls, id) && !selected.has(id)) {
+      selected.set(id, calls[id]);
+      id = calls[id].parent_tool_call_id;
+    }
+  }
+  return { active: true, ...summary, progress_revision: job.progress_revision,
+    calls: ['scope_changed', 'seed_rebound', 'job_started', 'job_ended'].includes(event?.type)
+      ? calls : Object.fromEntries(selected) };
+}
+
+function advanceTrigger(job, data) {
+  const row = data.delta ?? data;
+  if (row.v !== 2) {
+    // Preserve historical snapshots verbatim, including fields absent in v1.
+    const snapshot = row.state ?? row.snapshot;
+    job.trigger_state = row.event
+      ? Object.assign(applyTriggerEvent(job.trigger_state ?? createTriggerState({ active: true }), row.event).state, snapshot)
+      : snapshot;
+    return;
+  }
+  // Checkpoint summaries describe the event, not a second authoritative
+  // mutation. Only an explicit todo transition can supersede branch facts.
+  const next = applyTriggerDelta(deltaWindow(job, row.event), row);
+  const index = job.trigger_state?.calls ?? {};
+  Object.defineProperties(index, Object.getOwnPropertyDescriptors(next.calls));
+  job.trigger_state = { ...next, calls: index };
+  job.progress_revision = next.progress_revision;
+}
+
+function unchangedTrigger(job, data) {
+  const row = data.delta ?? data;
+  const state = job?.trigger_state;
+  if (!job || (data.job_id && job.job_id !== data.job_id)) return true;
+  if (row.v !== 2) {
+    const preview = { trigger_state: structuredClone(state) };
+    advanceTrigger(preview, row);
+    return isDeepStrictEqual(state, preview.trigger_state);
+  }
+  const event = row.event;
+  if (event?.type === 'tool_call' && (typeof event.toolCallId !== 'string' || !event.toolCallId.trim() ||
+      typeof event.toolName !== 'string' || !event.toolName.trim())) return true;
+  const before = createTriggerState({ snapshot: deltaWindow(job, event) });
+  return isDeepStrictEqual(before, applyTriggerDelta(before, row));
+}
+
 function reduceState(state, data, owned = false) {
   const next = owned ? state : structuredClone(state);
   data = structuredClone(data);
   if (data.type === 'job_opened') {
     next.job = openJob(data);
+    if (next.branchTodo) advanceTrigger(next.job, next.branchTodo);
     const number = /^J(\d+)$/.exec(data.job_id);
     if (number) next.next_job_number = Math.max(next.next_job_number, Number(number[1]) + 1);
     return next;
@@ -225,6 +281,7 @@ function reduceState(state, data, owned = false) {
       break;
     case 'seed_bound':
       if (job.seed?.hash !== data.seed.hash) {
+        delete job.pending_nudge;
         job.progress_revision++;
         if (job.trigger_state) job.trigger_state = reduceTriggers(
           job.trigger_state, { type: 'seed_rebound' },
@@ -235,13 +292,14 @@ function reduceState(state, data, owned = false) {
       if (data.job_epoch !== undefined) job.job_epoch = data.job_epoch;
       break;
     case 'trigger_state_recorded':
-      job.trigger_state = data.event
-        ? Object.assign(applyTriggerEvent(
-          job.trigger_state ?? createTriggerState({ active: true }), data.event,
-        ).state, data.state)
-        : data.state;
+      advanceTrigger(job, data);
+      if (data.pending_nudge) job.pending_nudge = data.pending_nudge;
+      if ((data.delta ?? data).event?.todo_progress) {
+        next.branchTodo = { v: 2, event: { type: 'todo_state', todo_progress: job.trigger_state.todo_progress } };
+      }
       break;
     case 'nudge_recorded':
+      if (job.pending_nudge?.episode_id === data.episode_id) delete job.pending_nudge;
       job.nudges.push(data);
       job.counters.nudges++;
       if (data.kind === 'failure') job.counters.failure_nudges++;
@@ -259,9 +317,22 @@ export function reduceEntry(state, data) {
 }
 
 function replayState(entries) {
-  return entries.filter(entry => entry.type === 'custom' && entry.customType === LEDGER_ENTRY_TYPE)
-    .reduce((state, entry) => reduceState(state, entry.data, true), initialState());
+  const state = initialState();
+  for (const entry of entries) {
+    if (entry.type !== 'custom') continue;
+    if (entry.customType === 'senpi.todo-state') {
+      const delta = triggerDelta({ type: 'todo_state', data: entry.data });
+      if (!delta.event.todo_progress) continue;
+      state.branchTodo = delta;
+      if (state.job?.status === 'active') advanceTrigger(state.job, delta);
+    } else if (entry.customType === LEDGER_ENTRY_TYPE) {
+      reduceState(state, entry.data, true);
+    }
+  }
+  return state;
 }
+
+const triggerIdentity = job => [job?.job_id, job?.job_epoch, job?.progress_revision, job?.trigger_state];
 
 export function replayLedger(branch) {
   return project(replayState(branch));
@@ -322,7 +393,7 @@ export function createLedger(pi) {
       let ids;
       if (data.type === 'job_ended') ids = unresolvedByJob.get(job.job_id);
       else if (data.type === 'trigger_state_recorded') {
-        const failure = data.state?.predecessor;
+        const failure = data.state?.predecessor ?? (data.v === 2 ? job.trigger_state?.predecessor : undefined);
         ids = failure?.outcome === 'failure'
           ? failures.get(JSON.stringify([job.job_id, failure.key])) : undefined;
       } else {
@@ -355,6 +426,11 @@ export function createLedger(pi) {
       return () => listeners.delete(listener);
     },
     append(data, { snapshot = true } = {}) {
+      if (data.type === 'trigger_state_recorded' && unchangedTrigger(state.job, data)) {
+        if (snapshot) return ledger.state;
+        return;
+      }
+      const before = triggerIdentity(state.job);
       const previous = state.requests[data.request_id];
       if (previous && ['consult_native_result', 'consult_accounted'].includes(data.type)) {
         assert.ok(!Object.hasOwn(previous.native_attempts ?? {}, data.native_attempt ?? 'legacy'),
@@ -367,22 +443,28 @@ export function createLedger(pi) {
       for (const event of [data, ...(data.events ?? [])]) {
         if (event.type.startsWith('consult_') && event.request_id !== undefined) indexRequest(event.request_id);
       }
-      if (['job_opened', 'seed_bound', 'trigger_state_recorded'].includes(data.type)) triggerRevision++;
+      if (data.type === 'trigger_state_recorded' ||
+          !isDeepStrictEqual(before, triggerIdentity(state.job))) triggerRevision++;
       const repeatedTerminal = previous && !consultPending(previous) &&
         ['consult_finished', 'consult_interrupted'].includes(data.type);
       if (!repeatedTerminal) for (const event of [data, ...(data.events ?? [])]) {
-        for (const listener of listeners) listener(event);
+        // Recurrence accounting consumes the post-event predecessor, not a
+        // second persisted copy of its operation arguments and error tails.
+        const notification = event.type === 'trigger_state_recorded' && (event.delta ?? event).v === 2
+          ? { ...event, state: { predecessor: structuredClone(state.job.trigger_state.predecessor) } } : event;
+        for (const listener of listeners) listener(notification);
       }
       if (snapshot) return ledger.state;
     },
     rebuild(branch, allEntries = branch) {
+      const before = triggerIdentity(state.job);
       const canonical = replayState(allEntries);
       state = branch === allEntries ? canonical : replayState(branch);
       state.requests = canonical.requests;
       state.next_job_number = Math.max(state.next_job_number, canonical.next_job_number);
       for (const index of [indexed, chargedByJob, pendingByJob, failures, unresolvedByJob]) index.clear();
       for (const id of Object.keys(state.requests)) indexRequest(id);
-      triggerRevision++;
+      if (!isDeepStrictEqual(before, triggerIdentity(state.job))) triggerRevision++;
       for (const consult of Object.values(state.requests)) {
         if (consultPending(consult)) ledger.append({
           type: 'consult_interrupted', job_id: consult.job_id,

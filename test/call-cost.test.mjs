@@ -12,16 +12,29 @@ test('hot job facts stay detached from canonical state', async t => {
   job.oracle_task_ids.push('forged');
   job.trigger_state.predecessor = null;
   await f.step(81); await f.step(82);
-  assert.equal(Object.keys(f.ledger.state.job.trigger_state.calls).length, 82);
+  assert.equal(Object.keys(f.ledger.state.job.trigger_state.calls).length, 74);
   assert.equal(f.ledger.state.job.counters.consults, 4);
   assert.equal(f.ledger.ownsTask('forged'), false);
 });
 
-test('5000 mixed calls retain every id and exactly match cold reload at 600 and 5000', async t => {
+test('5000 mixed calls retain persisted ids and exactly match cold reload at 600 and 5000', async t => {
   const f = callCostFixture();
   t.after(f.close);
+  // Drops read (slot 6) and oracle_consult descendants (slot 4) without bloating
+  // the journal, while retaining every tracked failing/recovery/edit/eval-fail call.
+  const expectedTracked = n => {
+    let dropped = 0;
+    for (let i = 1; i <= n; i++) {
+      const slot = i % 20;
+      if (slot === 6 || slot === 4) dropped++;
+    }
+    return n - dropped;
+  };
   const benchmark = await mixedCallBenchmark(f, 5000, async count => {
-    assert.equal(Object.keys(f.ledger.state.job.trigger_state.calls).length, count);
+    assert.equal(Object.keys(f.ledger.state.job.trigger_state.calls).length, expectedTracked(count));
+    assert.equal(Object.hasOwn(f.ledger.state.job.trigger_state.calls, 'cost-6'), false, 'observational read calls must be filtered');
+    assert.equal(Object.hasOwn(f.ledger.state.job.trigger_state.calls, 'cost-4'), false, 'oracle_consult descendants must not bloat the journal');
+    assert.equal(Object.hasOwn(f.ledger.state.job.trigger_state.calls, 'cost-1'), true, 'failing eval calls must still be tracked');
     assert.deepEqual(replayLedger(f.entries), f.ledger.state);
     const cold = callCostFixture(f.entries, f.ctx.cwd);
     try {
@@ -41,7 +54,7 @@ test('5000 mixed calls retain every id and exactly match cold reload at 600 and 
     assert.ok(late <= benchmark.event_costs_ms[200][key] * 2,
       JSON.stringify({ key, early: benchmark.event_costs_ms[200][key], late }));
   }
-  assert.equal(Object.keys(f.ledger.state.job.trigger_state.calls).length, 5001);
+  assert.equal(Object.keys(f.ledger.state.job.trigger_state.calls).length, expectedTracked(5000));
 });
 
 test('a failed detector append resynchronizes before the next delivered event', async t => {
@@ -53,7 +66,8 @@ test('a failed detector append resynchronizes before the next delivered event', 
     if (data.type === 'trigger_state_recorded') throw new Error('fixture persistence failure');
     return append(_type, data);
   };
-  await assert.rejects(f.call('lost', 'bash', { command: 'lost-operation' }), /fixture persistence failure/);
+  await f.call('lost', 'bash', { command: 'lost-operation' });
+  await assert.rejects(f.result('lost', 'bash', { exit_code: 1 }), /fixture persistence failure/);
   f.pi.appendEntry = append;
   await f.call('other', 'bash', { command: 'lost-operation' });
   await f.result('other', 'bash', { exit_code: 1 });

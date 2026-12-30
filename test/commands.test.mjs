@@ -25,8 +25,10 @@ test('commands persist open, pause, resume, end, and monotonically numbered jobs
   await f.emit('session_start');
   await f.command('oracle', 'on');
   assert.equal(f.runtime.ledger.state.job.job_id, 'J1');
+  const afterFirstOn = f.calls.appendEntry.length;
+  assert.equal(f.calls.appendEntry.filter(([, d]) => d.type === 'job_opened').length, 1);
   await f.command('oracle', 'on');
-  assert.equal(f.calls.appendEntry.length, 1);
+  assert.equal(f.calls.appendEntry.length, afterFirstOn);
   await f.command('oracle', 'off');
   assert.equal(f.runtime.ledger.state.job.status, 'paused');
   await f.command('oracle', 'on');
@@ -472,4 +474,94 @@ test('extension registration order and status hub wiring at session_start and se
   const snap3 = globalThis[statusKey].sessions['fake-session'];
   assert.equal(snap3.job_id, null);
   assert.equal(snap3.status, null);
+});
+
+test('overlapping Promise rebuild discards stale completion and advances getGeneration before first await', async t => {
+  delete globalThis[Symbol.for('omo.oracle-advisor.status.v1')];
+  const f = setup(t);
+  let resolveFirst;
+  let resolveSecond;
+  let call = 0;
+  const staleEntries = [
+    { type: 'custom', id: 's1', customType: 'oracle-advisor', data: { type: 'job_opened', job_id: 'STALE', job_epoch: 0, opened_at: '2026-12-30T00:00:00.000Z' } },
+  ];
+  const freshEntries = [
+    { type: 'custom', id: 'f1', customType: 'oracle-advisor', data: { type: 'job_opened', job_id: 'FRESH', job_epoch: 0, opened_at: '2026-12-30T00:01:00.000Z' } },
+  ];
+  f.ctx.sessionManager.getFullBranch = () => {
+    call += 1;
+    if (call === 1) return new Promise(resolve => { resolveFirst = resolve; });
+    if (call === 2) return new Promise(resolve => { resolveSecond = resolve; });
+    return Promise.resolve(freshEntries);
+  };
+  f.ctx.sessionManager.getBranch = () => {
+    throw new Error('rebuild should prefer getFullBranch via readBranch');
+  };
+  f.ctx.sessionManager.getEntries = () => Promise.resolve(call === 1 ? staleEntries : freshEntries);
+
+  assert.equal(f.runtime.getGeneration(), 0);
+  const startHandlers = f.calls.on.filter(([name]) => name === 'session_start').map(([, fn]) => fn);
+  const treeHandlers = f.calls.on.filter(([name]) => name === 'session_tree').map(([, fn]) => fn);
+  const shutdownHandlers = f.calls.on.filter(([name]) => name === 'session_shutdown').map(([, fn]) => fn);
+  // extension.mjs registers its lifecycle handlers right before registerStatusHub (last).
+  const extStart = startHandlers.at(-2);
+  const extTree = treeHandlers.at(-2);
+  const extShutdown = shutdownHandlers.at(-2);
+  const hubStart = startHandlers.at(-1);
+  const hubTree = treeHandlers.at(-1);
+
+  const startPromise = extStart({}, f.ctx);
+  assert.equal(f.runtime.getGeneration(), 1, 'session_start advances generation before first await');
+
+  const treePromise = extTree({}, f.ctx);
+  assert.equal(f.runtime.getGeneration(), 2, 'session_tree advances generation before first await');
+
+  // Resolve the newer branch first while the initial session_start is still suspended.
+  // Normal sequential event dispatch runs hubTree before hubStart settles.
+  resolveSecond(freshEntries);
+  await treePromise;
+  await hubTree({}, f.ctx);
+  assert.equal(f.runtime.ledger.state.job?.job_id, 'FRESH');
+  assert.equal(globalThis[Symbol.for('omo.oracle-advisor.status.v1')]?.sessions?.['fake-session']?.job_id, 'FRESH',
+    'fresh session_tree must publish even before suspended initial session_start settles');
+
+  resolveFirst(staleEntries);
+  await startPromise;
+  await hubStart({}, f.ctx);
+  assert.equal(f.runtime.ledger.state.job?.job_id, 'FRESH', 'stale rebuild completion must be discarded');
+  assert.equal(globalThis[Symbol.for('omo.oracle-advisor.status.v1')]?.sessions?.['fake-session']?.job_id, 'FRESH');
+
+  const shutPromise = extShutdown({}, f.ctx);
+  assert.equal(f.runtime.getGeneration(), 3, 'session_shutdown advances generation before first await');
+  await shutPromise;
+});
+
+test('status uses loadEffectiveRoutingTable for routing.v2.json precedence and corrupt v2 degradation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'oracle-cmd-routing-'));
+  const priorSenpi = process.env.SENPI_CODING_AGENT_DIR;
+  const priorOmo = process.env.OMO_CODING_AGENT_DIR;
+  t.after(() => {
+    if (priorSenpi === undefined) delete process.env.SENPI_CODING_AGENT_DIR;
+    else process.env.SENPI_CODING_AGENT_DIR = priorSenpi;
+    if (priorOmo === undefined) delete process.env.OMO_CODING_AGENT_DIR;
+    else process.env.OMO_CODING_AGENT_DIR = priorOmo;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env.SENPI_CODING_AGENT_DIR = dir;
+  delete process.env.OMO_CODING_AGENT_DIR;
+  const oaDir = join(dir, 'oracle-advisor');
+  mkdirSync(oaDir, { recursive: true });
+  const shipped = readFileSync(join(import.meta.dirname, '..', 'config', 'routing.default.json'), 'utf8');
+  writeFileSync(join(oaDir, 'routing.json'), shipped);
+  writeFileSync(join(oaDir, 'routing.v2.json'), shipped);
+
+  const f = setup(t);
+  await f.emit('session_start');
+  const validRes = await f.command('oracle', 'status');
+  assert.equal(validRes.table_state, 'valid');
+
+  // Corrupt v2 must NOT fall back silently to valid v1 routing.json.
+  writeFileSync(join(oaDir, 'routing.v2.json'), '{not-json');
+  const invalidRes = await f.command('oracle', 'status');
+  assert.match(invalidRes.table_state, /^invalid:/);
 });

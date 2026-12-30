@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { createTransport, TRANSPORT_DECISION } from '../src/transport.mjs';
+import { createTransport, isTaskFencedOrPausedAsync, isTaskFencedOrPausedSync, TRANSPORT_DECISION } from '../src/transport.mjs';
 import { createLedger } from '../src/ledger.mjs';
 import { createFakePi } from './helpers/fake-pi.mjs';
 
@@ -288,6 +288,97 @@ test('an already-aborted consult never dispatches a model call', async t => {
   assert.equal(f.calls.executeTool.length, 0);
   assert.equal(f.transport.running, null);
 });
+
+test('a promised session hold is not a synchronous pause but blocks async retirement', async t => {
+  const f = fixture(t);
+  f.ctx.getPauseState = async () => ({ holds: [{ kind: 'session_hold' }] });
+  f.ctx.sessionManager.getBranch = async () => [];
+  assert.equal(isTaskFencedOrPausedSync(f.ctx, 'held'), false);
+  assert.equal(await isTaskFencedOrPausedAsync(f.ctx, 'held'), true);
+  const result = await f.run('aborted', { signal: AbortSignal.abort() });
+  assert.equal(result.reason, 'paused_by_stop');
+  assert.equal(f.calls.executeTool.length, 0);
+});
+
+test('promised run fences apply only to their task; rejected live state falls back to history', async t => {
+  const f = fixture(t);
+  f.ctx.getPauseState = async () => ({ holds: [{ kind: 'run_fence', data: { runRef: { id: 'held' } } }] });
+  f.ctx.sessionManager.getBranch = () => [];
+  const fence = {};
+  assert.equal(isTaskFencedOrPausedSync(f.ctx, undefined, fence), false);
+  assert.equal(await isTaskFencedOrPausedAsync(f.ctx, 'held', fence), true);
+  assert.equal(await isTaskFencedOrPausedAsync(f.ctx, 'other', fence), false);
+  f.ctx.getPauseState = async () => { throw new Error('no live pause state'); };
+  f.ctx.sessionManager.getBranch = async () => [
+    { type: 'custom', customType: 'session-hold', data: { op: 'add', key: 'session_hold:1' } },
+  ];
+  assert.equal(await isTaskFencedOrPausedAsync(f.ctx, 'other'), true);
+});
+
+for (const scenario of ['fenced', 'live-hold', 'unrelated', 'completed-during-read']) {
+  test(`abort waits for promised history before retirement: ${scenario}`, { timeout: 5000 }, async t => {
+    const fenced = scenario === 'fenced' || scenario === 'live-hold';
+    const admitted = Promise.withResolvers(), history = Promise.withResolvers(), reading = Promise.withResolvers();
+    const outer = new AbortController();
+    const f = fixture(t, { execute(name, args, options, state) {
+      if (name !== 'task') return;
+      const task = { task_id: 'held', status: 'running', residency_state: 'resident', description: args.description };
+      state.records.set('held', task);
+      state.snapshot(task);
+      admitted.resolve();
+      return new Promise(resolve => options.signal.addEventListener('abort', () =>
+        resolve(outcome({ task_id: 'held', status: 'cancelled' })), { once: true }));
+    } });
+    if (scenario === 'live-hold') {
+      f.ctx.getPauseState = () => { reading.resolve(); return history.promise; };
+      f.ctx.sessionManager.getBranch = async () => [];
+    } else {
+      f.ctx.sessionManager.getBranch = () => history.promise;
+      f.ctx.sessionManager.getFullBranch = () => { reading.resolve(); return history.promise; };
+    }
+    const pending = f.run('held', { signal: outer.signal });
+    await admitted.promise;
+    outer.abort();
+    try {
+      assert.equal(await Promise.race([reading.promise, pending]), undefined);
+      assert.deepEqual(f.calls.executeTool.map(([name]) => name), ['task']);
+      if (scenario === 'completed-during-read') {
+        const task = f.records.get('held');
+        task.status = 'completed';
+        f.snapshot(task);
+      }
+    } finally {
+      history.resolve(scenario === 'live-hold' ? { holds: [{ kind: 'session_hold' }] } :
+        [{ type: 'custom', customType: 'session-hold',
+        data: { op: 'add', key: `run_fence:task:${fenced ? 'held' : 'elsewhere'}` } }]);
+    }
+    const result = await pending;
+    assert.equal(result.status, 'cancelled');
+    assert.equal(result.reason === 'paused_by_stop', fenced);
+    assert.equal(f.calls.executeTool.filter(([name]) => name === 'task_cancel').length, fenced ? 0 : 1);
+    assert.equal(f.records.get('held').residency_state, fenced ? 'resident' : 'persisted_only');
+    assert.equal(f.transport.running, null);
+  });
+}
+
+for (const reject of [true, false]) {
+  test(`native cancellation checks async session hold before cleanup: rejection=${reject}`, async t => {
+    const f = fixture(t, { execute(name, args, _options, state) {
+      if (name !== 'task') return;
+      const task = { task_id: 'parked', status: 'running', residency_state: 'resident', description: args.description };
+      state.records.set(task.task_id, task);
+      state.snapshot(task);
+      if (reject) throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+      return outcome({ task_id: task.task_id, status: 'cancelled' });
+    } });
+    f.ctx.sessionManager.getBranch = async () => [
+      { type: 'custom', customType: 'session-hold', data: { op: 'add', key: 'session_hold:7' } },
+    ];
+    const result = await f.run();
+    assert.equal(result.reason, 'paused_by_stop');
+    assert.deepEqual(f.calls.executeTool.map(([name]) => name), ['task']);
+  });
+}
 
 test('cancel during the pre-dispatch status read prevents revival and fallback', { timeout: 2000 }, async t => {
   const inspecting = Promise.withResolvers();

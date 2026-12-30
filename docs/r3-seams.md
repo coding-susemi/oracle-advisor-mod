@@ -40,187 +40,130 @@ Primary-agents writes identity entries to the session branch. The advisor reads 
 
 ---
 
-## 2. J2 Routing Table Contract (Must have 2, 3, 11)
+## 2. J2 Routing Table Contract (Must have 2, 3, 11; Gen8 v2)
 
-### 2.1 Schema & Location
-- **Path:** `<agentDir>/oracle-advisor/routing.json` (where `<agentDir>` is `SENPI_CODING_AGENT_DIR ?? OMO_CODING_AGENT_DIR`).
-- **Read Semantics:** Read synchronously at each admission. No in-memory cache across turns.
-- **Admission Timing:** Decided once inside `oracle_consult.execute` before `consult_admitted` is appended (src/consult.mjs:320-338) and stored with it; never recomputed for that request. Refused admissions record `advisor: null`.
+### 2.1 Schema & Sidecar Precedence (`loadEffectiveRoutingTable`)
+- **Paths:** `<agentDir>/oracle-advisor/routing.v2.json` (checked first) then `<agentDir>/oracle-advisor/routing.json` (fallback when `routing.v2.json` is absent), where `<agentDir>` is `SENPI_CODING_AGENT_DIR ?? OMO_CODING_AGENT_DIR`.
+- **Read Semantics:** Read synchronously via `loadEffectiveRoutingTable(options)` at each admission and in `/oracle status`. No in-memory cache across turns.
+- **Admission Timing:** Decided once inside `oracle_consult.execute` before `consult_admitted` is appended and stored with it; never recomputed for that request. Refused admissions record `advisor: null`.
 - **Degradation:**
-  - Absent file: Fallback to today's dispatch (`legacy` source, `table_absent` reason) silently.
-  - Invalid JSON / schema: Fallback to today's dispatch (`legacy` source, `table_invalid` reason) plus exactly one `ctx.ui.notify` per session.
+  - Both files absent (or `<agentDir>` unset): `status: 'table_absent'`, `table_state: 'absent'` -> fallback to legacy dispatch silently.
+  - Selected file corrupt or schema-invalid: `status: 'table_invalid'`, `table_state: 'invalid: <reason>'` -> fallback to legacy dispatch plus at most one warning per session (`ctx.ui.notify` / `onWarning`, deduplicated by `notified` Set). When `routing.v2.json` exists and is corrupt/invalid, loader degrades to `table_invalid` and **never** silently falls back to v1 `routing.json`.
 
-### 2.2 Schema Definition
+### 2.2 Schema Versions (`v: 1` Legacy & `v: 2` Default)
+`validateRouting(json)` dispatches by `json.v` to `validateRoutingV1(json)` or `validateRoutingV2(json)`.
+
+- **`v: 1` (100% backwards-compatible):**
+  - Top-level keys: `v`, `profiles`, `by_family`, `by_agent`, `by_nature`.
+  - Profile names: `^[a-z][a-z0-9-]{0,31}$`.
+  - `by_family`: exact keys `claude`, `gpt`, `other`.
+  - `by_nature`: exact keys `design`, `lowlevel`.
+  - Legacy unpinned `{}` profiles and Gemini models under `family: "other"` or `family: "gemini"` remain valid.
+- **`v: 2` (Gen8 3-way frontier schema):**
+  - Top-level keys: `v`, `profiles`, `by_family`, `by_agent`, `by_nature`, and optional `escalation`.
+  - Profile names: `^[a-z][a-z0-9_-]{0,31}$` (allows hyphenated/underscored names such as `astra-high`, `astra-xhigh`).
+  - Profile `family`: required when `model` is set; enum `claude | gemini | gpt | other`. The pinned model segment (matching `(?:provider/)+model[:level]`) must match its declared family (`gemini` for Gemini models, `claude` for Claude, `gpt` for GPT/`o1`/`o3`/`o4`/Codex, `other` for DeepSeek/other models). Omo aliases (e.g. `astra-high`) are rejected as `model` pins.
+  - `by_family`: `by_family.other` is required; allowed keys are the 6 driver families `claude`, `gemini_pro`, `gemini_fast`, `gpt`, `deepseek`, `other`. Each entry must contain `{ work, completion }` referencing declared profiles.
+  - `by_agent`: keys must be valid agent IDs (`sisyphus`, `hephaestus`, `prometheus`, `atlas`), each `{ work, completion }`.
+  - `by_nature`: flexible keys matching `^[a-z][a-z0-9_-]{0,31}$` (excluding reserved outcomes `neutral` and `mixed`), each mapping to a declared profile name.
+  - `escalation` (optional): `{ after_work_recurrence?: { from_profiles: string[], to: string } }`, where `from_profiles` is a non-empty array of declared profile names and `to` names a declared profile.
+
+### 2.3 Default Routing Table (`config/routing.default.json`, `v: 2`)
+Preserves `dori-google/claude-opus-5-5:high`, removes all retired providers/models (`anthropic-subscription`, `antigravity-ocx`, `ollama`, `gpt-6-astra`), and routes 0% GPT by default on `by_agent`, `by_family`, and `completion` consults. GPT (`astra-high` / `astra-xhigh`) is strictly limited to `work` `visual_ui_3d`, `work` `lowlevel_debug`, explicit `main_pick`, and 1-shot `after_work_recurrence` escalation.
+
 ```json
 {
-  "$schema": "http://json-schema.org/draft-07/schema#",
-  "type": "object",
-  "required": ["v", "profiles", "by_family", "by_agent", "by_nature"],
-  "properties": {
-    "v": { "type": "integer", "const": 1 },
-    "profiles": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "object",
-        "required": [],
-        "properties": {
-          "model": { "type": "string" },
-          "family": { "type": "string", "enum": ["claude", "gpt", "other"] }
-        },
-        "additionalProperties": false
-      }
-    },
-    "by_family": {
-      "type": "object",
-      "required": ["claude", "gpt", "other"],
-      "properties": {
-        "claude": { "$ref": "#/definitions/kindMapping" },
-        "gpt": { "$ref": "#/definitions/kindMapping" },
-        "other": { "$ref": "#/definitions/kindMapping" }
-      },
-      "additionalProperties": false
-    },
-    "by_agent": {
-      "type": "object",
-      "additionalProperties": { "$ref": "#/definitions/kindMapping" }
-    },
-    "by_nature": {
-      "type": "object",
-      "required": ["design", "lowlevel"],
-      "properties": {
-        "design": { "type": "string" },
-        "lowlevel": { "type": "string" }
-      },
-      "additionalProperties": false
-    }
-  },
-  "additionalProperties": false,
-  "definitions": {
-    "kindMapping": {
-      "type": "object",
-      "required": ["work", "completion"],
-      "properties": {
-        "work": { "type": "string" },
-        "completion": { "type": "string" }
-      },
-      "additionalProperties": false
-    }
-  }
-}
-```
-
-### 2.3 Strict Validation Constraints
-- **Profile Names:** Must match `^[a-z][a-z0-9-]{0,31}$`.
-- **Profile Models:**
-  - Must conform to `provider/model[:level]` grammar (e.g. `chatgpt-subscription/gpt-6-astra:high`).
-  - If a model is specified, `family` is required. The model ID portion (after `/` and before `:`) must strictly classify to the declared profile `family` under `familyOf(modelId)`. There is no `other` family bypass for Claude or GPT model IDs.
-  - Omo aliases (e.g. `astra-high`) are NOT accepted as valid task pins and must be rejected by `validateRouting`.
-  - An empty profile object `{}` indicates the default Claude Oracle role without overrides.
-- **Reference Integrity:** Every profile referenced in `by_family`, `by_agent`, or `by_nature` must exist in `profiles`.
-- **Agent Keys in `by_agent`:** Must be valid agent IDs (`sisyphus`, `hephaestus`, `prometheus`, `atlas`).
-- **Nature Keys in `by_nature`:** Must contain exactly `design` and `lowlevel`.
-
-### 2.4 Default Routing Table (`config/routing.default.json`)
-```json
-{
-  "v": 1,
+  "v": 2,
   "profiles": {
-    "claude": {},
-    "gpt": {
-      "model": "chatgpt-subscription/gpt-6-astra:high",
-      "family": "gpt"
-    }
+    "claude": { "model": "dori-google/claude-opus-5-5:high", "family": "claude" },
+    "neon": { "model": "dori-google/gemini-4-neon:xhigh", "family": "gemini" },
+    "astra-high": { "model": "chatgpt-subscription/gpt-6.3-astra:high", "family": "gpt" },
+    "astra-xhigh": { "model": "chatgpt-subscription/gpt-6.3-astra:xhigh", "family": "gpt" }
+  },
+  "by_agent": {
+    "atlas": { "work": "claude", "completion": "neon" },
+    "sisyphus": { "work": "claude", "completion": "claude" },
+    "hephaestus": { "work": "claude", "completion": "neon" }
   },
   "by_family": {
-    "claude": {
-      "work": "gpt",
-      "completion": "gpt"
-    },
-    "gpt": {
-      "work": "claude",
-      "completion": "claude"
-    },
-    "other": {
-      "work": "claude",
-      "completion": "gpt"
-    }
+    "gemini_fast": { "work": "claude", "completion": "neon" },
+    "gpt": { "work": "claude", "completion": "neon" },
+    "deepseek": { "work": "claude", "completion": "neon" },
+    "other": { "work": "claude", "completion": "neon" },
+    "gemini_pro": { "work": "claude", "completion": "claude" },
+    "claude": { "work": "neon", "completion": "neon" }
   },
-  "by_agent": {},
   "by_nature": {
-    "design": "claude",
-    "lowlevel": "gpt"
+    "visual_ui_3d": "astra-high",
+    "lowlevel_debug": "astra-xhigh",
+    "architecture_plan": "neon",
+    "code_spec_review": "claude"
+  },
+  "escalation": {
+    "after_work_recurrence": {
+      "from_profiles": ["claude", "neon"],
+      "to": "astra-xhigh"
+    }
   }
 }
 ```
 
 ---
 
-## 3. Main Family & Routing Resolution (Must have 2, 4)
+## 3. Main Family & Routing Resolution (Must have 2, 4; Gen8 v2)
 
-### 3.1 Main Family Detection (`familyOf`)
-Extracted from `ctx.model` (the model running the turn).
-- The ID used is the provider model ID (`ctx.model.id`, e.g. `claude-opus-5-5`, `gpt-6-astra`), never an omo alias like `astra-high`.
-- Lower-cased model ID:
-  - Contains `'claude'` -> `'claude'`
-  - Starts with `'gpt-'` -> `'gpt'`
-  - Empty or absent `ctx.model` -> `'unknown'` -> today's dispatch
-  - Anything else -> `'other'`
+### 3.1 Family Classifiers (`familyOf` & `driverFamilyOf`)
+- **`familyOf(modelId)` (v1 contract, unchanged):** Lower-cased model ID containing `'claude'` -> `'claude'`; starting with `'gpt-'` -> `'gpt'`; empty/absent -> `'unknown'`; everything else (including `'gemini-4-neon'`) -> `'other'`.
+- **`driverFamilyOf(model)` (v2 6-family classifier):** Accepts raw model IDs or `provider/model[:level]` pins (extracts segment after last `/` and before `:`, lower-cased):
+  - `claude*` -> `'claude'`
+  - `deepseek*` -> `'deepseek'` (evaluated before Gemini flash so `deepseek-v4.1-flash` classifies as `'deepseek'`)
+  - `gemini-4-neon` / `gemini-*-pro*` -> `'gemini_pro'`
+  - `gemini-helium` / `gemini-*-flash*` -> `'gemini_fast'`
+  - `gpt-*` / `o1` / `o3` / `o4` / `codex` -> `'gpt'`
+  - empty / missing -> `'unknown'`
+  - everything else -> `'other'`
 
 ### 3.2 Resolution Order
-Evaluated once at consult admission:
-1. **Task Nature:** If nature is `'design'` or `'lowlevel'`, use `by_nature[nature]`.
-   - `source = 'by_nature'`, `reason = nature`
-   - Nature strictly takes precedence over `by_agent` and `by_family`.
-2. **Per-Agent Override:** If `driver` is non-null and `by_agent[driver]?.[kind]` is configured:
-   - `source = 'by_agent'`, `reason = `${driver}:${kind}``
-3. **Main Family:** If `mainFamily` is `'claude'`, `'gpt'`, or `'other'` and `by_family[mainFamily]?.[kind]` is configured:
-   - `source = 'by_family'`, `reason = `${mainFamily}:${kind}``
-4. **Fallback:** If `mainFamily === 'unknown'` or no rule matched:
-   - `profile = null`, `model = null`, `source = 'legacy'`, `reason = 'family_unknown'` (or `'fallback'`)
+`resolveAdvisor(input)` dispatches to `resolveAdvisorV1` when `table.v === 1` and `resolveAdvisorV2` when `table.v === 2`.
+
+**`v: 2` priority order:**
+1. **`main_pick`:** Explicit pick resolved deterministically via `pickProfileForAdvisor(table, mainPick)` (`claude -> claude`, `neon`/`gemini -> neon || gemini`, `astra`/`gpt -> astra-xhigh || astra-high || gpt`, or exact pinned profile name). Unhonourable picks return `{ profile: null, model: null, source: 'main_pick', reason: 'advisor_unavailable' }` without substitution.
+2. **Work `escalation`:** Only when `kind === 'work'` and caller passes escalation eligibility (`escalation === true` or `{ eligible: true, priorProfile? }` matching `escalation.after_work_recurrence.from_profiles`). Resolves to `escalation.after_work_recurrence.to` with `source: 'escalation'`.
+3. **Work `by_nature`:** Only when `kind === 'work'` and `nature` is non-neutral/non-mixed and matches an own key of `table.by_nature`.
+4. **`by_agent`:** Driver agent override `by_agent[driver][kind]`.
+5. **`by_family`:** Uses `driverFamilyOf(mainModel)` (or `mainFamily` if `mainModel` is omitted), looking up `by_family[family][kind]` with fallback to `by_family.other[kind]` when a custom v2 table omits that family.
+6. **Fallback:** Legacy dispatch (`profile: null, model: null, source: 'legacy'`, `reason: 'family_unknown'` or `'fallback'`).
+
+**`v: 1` compatibility (`resolveAdvisorV1`):**
+- Keeps v1 precedence (`main_pick` if passed -> `by_nature` -> `by_agent` -> `by_family` -> legacy fallback).
+- Maps v2 nature names `visual_ui_3d -> design` and `lowlevel_debug -> lowlevel` before lookup so v1 tables (including `qa/cases/r3-seams.mjs` `PIN_TABLE`) continue resolving cleanly with v2 `config/task-nature.json`.
 
 ---
 
-## 4. J11 Task Nature Classification & Freshness (Must have 6)
+## 4. J11 Task Nature Classification & Freshness (Must have 6; Gen8 v2)
 
-### 4.1 Nature Config (`config/task-nature.json`)
-```json
-{
-  "v": 1,
-  "design": {
-    "categories": ["visual-engineering"],
-    "skills": ["visual-qa"]
-  },
-  "lowlevel": {
-    "categories": [],
-    "skills": ["debugging"]
-  }
-}
-```
+### 4.1 Nature Config (`config/task-nature.json`, `v: 2`)
+Expanded from v1's 2 keys (`design`, `lowlevel`) to 4 disjoint nature keys:
+- `visual_ui_3d`: categories `["visual-engineering"]`, skills `["visual-qa", "frontend", "super-stitch", "formframe-3d", "subculture-3d-harness", "motion-graphics-recipes", "ui-visual-qa-dual-oracle"]`
+- `lowlevel_debug`: categories `[]`, skills `["debugging", "reverse-engineering", "reverse-engineer-anything", "fast-anything", "fast-optimize", "fast-port", "windows-hang-vs-crash-triage", "native-binary-version-diff", "game-asi-ingame-triage"]`
+- `architecture_plan`: categories `["unspecified-high", "ultrabrain"]`, skills `["ulw-plan", "hyperplan", "roadmap-review", "refactor"]`
+- `code_spec_review`: categories `["deep"]`, skills `["review-work", "remove-ai-slops", "programming"]`
 
 ### 4.2 Classification Rules (`classifyNature`)
-Observes lead `task` tool calls (single and batch `tasks[]`).
+Observes lead `task` tool calls (single and batch `tasks[]`) and supports both v1 (`design`/`lowlevel`) and v2 (4-nature or custom) tables.
 - **Items with a string `category` only:** Any item lacking a string `category` is ignored and returns `'neutral'`.
-- **Skills:** Extracted ONLY from the prompt's `Loadout:` line (Arsenal arming rule, C:/Users/USER/orca/projects/piomo-oracle-arsenal-mod/src/arming.mjs:33-60).
-  - The first line whose first non-whitespace token is `Loadout:`.
-  - Line breaks are split matching Arsenal: `\r\n`, `\n`, `\r`, `\u2028`, `\u2029`.
-  - Backticks are stripped; values are comma-separated.
-  - If `Loadout: none` or `Loadout: none - <reason>`, skills list is empty.
-  - If multiple `Loadout:` lines appear, the first line wins.
-  - **`load_skills` parameter is explicitly ignored** (it may have been armed by category tables).
+- **Skills:** Extracted ONLY from the prompt's `Loadout:` line (Arsenal arming rule):
+  - First line whose first non-whitespace token is `Loadout:` (line breaks `\r\n`, `\n`, `\r`, `\u2028`, `\u2029`).
+  - Backticks stripped, comma-separated; `Loadout: none` or `Loadout: none - <reason>` yields empty skills.
+  - **`load_skills` parameter is explicitly ignored.**
 - **Classification:**
-  - An item is `design` if its category matches `design.categories` or any skill matches `design.skills`.
-  - An item is `lowlevel` if its category matches `lowlevel.categories` or any skill matches `lowlevel.skills`.
-  - If an item matches both design and lowlevel: item is `mixed`.
-  - Batch of items:
-    - If all classified items are design -> `design`
-    - If all classified items are lowlevel -> `lowlevel`
-    - If items contain both design and lowlevel, or any item is mixed -> `mixed`
-    - If no items match either -> `neutral`
+  - Every nature key whose `categories` contains `category` or whose `skills` intersects parsed Loadout skills is matched.
+  - 0 matches -> `'neutral'`; 1 distinct match across an item or batch -> that nature key; `>= 2` distinct matches -> `'mixed'`.
 
 ### 4.3 Freshness Horizons
 Nature records are stored in a ring buffer (size 64) per session.
 - **Work consult:** Uses the newest record created after `max(session_start, last_owner_input, job_open)`.
-- **Completion consult:** Requires that ALL records created since `job_open` share one non-neutral value (`design` or `lowlevel`). If there are mixed records, conflicting records, or ring eviction occurred since job open, no override is applied (`neutral`).
+- **Completion consult:** Requires uniform non-neutral records since `job_open` (no ring eviction); in v2 routing, `by_nature` is work-only so completion consults route by `by_agent`/`by_family`.
 
 ---
 

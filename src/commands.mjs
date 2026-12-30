@@ -1,8 +1,6 @@
 import { CONSULT_CAP, OVERRIDE_MIN_REASON, REASON_MAX } from './contracts.mjs';
 import { openStops } from './ledger.mjs';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { validateRouting } from './seams.mjs';
+import { loadEffectiveRoutingTable } from './seams.mjs';
 import { noteJobOpen } from './nature.mjs';
 
 const USAGE = '/oracle on|off|end|status|cancel|override <stop_id> <reason>';
@@ -11,18 +9,8 @@ export const CHILD_SESSION_MESSAGE = 'not available in task child sessions';
 const agentDirectory = () => process.env.SENPI_CODING_AGENT_DIR ?? process.env.OMO_CODING_AGENT_DIR;
 
 function getTableState() {
-  const dir = agentDirectory();
-  if (!dir) return 'absent';
-  const filePath = join(dir, 'oracle-advisor', 'routing.json');
-  if (!existsSync(filePath)) return 'absent';
-  try {
-    const content = readFileSync(filePath, 'utf8');
-    const json = JSON.parse(content);
-    const val = validateRouting(json);
-    return val.valid ? 'valid' : `invalid: ${val.error}`;
-  } catch (err) {
-    return `invalid: ${err.message}`;
-  }
+  const loaded = loadEffectiveRoutingTable({ agentDir: agentDirectory() });
+  return loaded.table_state;
 }
 
 function lastAdvisorChoice(ledger) {

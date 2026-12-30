@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import { createFakePi } from './helpers/fake-pi.mjs';
 import { createLedger } from '../src/ledger.mjs';
+import { registerNudger } from '../src/nudger.mjs';
 import { registerStatusHub, STATUS_KEY } from '../src/status-hub.mjs';
 // Same key as REGISTRATION_KEY in src/extension.mjs, referenced without importing
 // the extension graph (other workers edit those modules concurrently).
@@ -124,6 +125,33 @@ describe('status-hub shape', () => {
     assert.notEqual(after, third);
     assert.equal(after.status, 'active');
     assert.equal(third.status, 'paused');
+  });
+
+  it('100 reads and real trigger/progress writes never republish status', async t => {
+    const fake = createFakePi({ sessionId: 'quiet' });
+    const ledger = createLedger(fake.pi);
+    const runtime = { ...makeRuntime(fake.pi, ledger), registerTool: fake.pi.registerTool, transport: {} };
+    registerNudger(fake.pi, runtime, { agentDir: () => undefined });
+    registerStatusHub(fake.pi, runtime);
+    await fake.emit('session_start');
+    openJob(ledger);
+    const before = hubOf().sessions.quiet;
+    let publishes = 0;
+    hubOf().sessions = new Proxy(hubOf().sessions, {
+      set(target, key, value) { publishes++; return Reflect.set(target, key, value); },
+    });
+    for (let i = 0; i < 100; i++) {
+      const tool = { toolCallId: `r${i}`, toolName: 'read', input: { path: 'file' } };
+      await fake.emit('tool_call', { ...tool, type: 'tool_call' });
+      await fake.emit('tool_result', { ...tool, type: 'tool_result', isError: false });
+    }
+    t.diagnostic(`read calls=100 republishes=${publishes}`);
+    assert.equal(publishes, 0);
+    ledger.append({ type: 'progress_recorded', revision: 2 });
+    ledger.append({ type: 'trigger_state_recorded', v: 2, event: { type: 'disposition_accepted' } });
+    assert.equal(hubOf().sessions.quiet, before);
+    ledger.append({ type: 'job_paused' });
+    assert.equal(publishes, 1);
   });
 
   it('removes the session snapshot on shutdown (stale_state)', async () => {

@@ -85,7 +85,8 @@ export function registerStatusHub(pi, runtime) {
     }
   };
 
-  const unsubscribe = runtime.ledger.subscribe?.(() => {
+  const unsubscribe = runtime.ledger.subscribe?.(event => {
+    if (event.type === 'trigger_state_recorded' || event.type === 'progress_recorded') return;
     for (const sessionId of known) publish(sessionId);
   });
 
@@ -109,7 +110,8 @@ export function registerStatusHub(pi, runtime) {
   pi.on('session_tree', async (_event, ctx) => {
     if (!leadOnly()) return;
     const sessionId = ctx?.sessionManager?.getSessionId?.();
-    if (!sessionId || !known.has(sessionId)) return;
+    if (!sessionId) return;
+    known.add(sessionId);
     publish(sessionId);
   });
   pi.on('session_shutdown', async (_event, ctx) => {

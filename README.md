@@ -102,10 +102,10 @@ one question:
 oracle_consult({ kind: "work", question: "Is this lock order safe?", advisor: "gpt" })
 ```
 
-Allowed values are `claude` and `gpt`. A pick takes precedence over the routing
+Allowed values are `claude`, `gpt`, `gemini`, `neon`, and `astra`. A pick takes precedence over the routing
 table and is recorded as `advisor_source: "main_pick"` with the actually used
-`model` in the receipt. It is honoured only by a routing profile whose pinned
-model belongs to that family; otherwise the consult is refused as
+`model` in the receipt. It is honoured only by a matching named routing profile whose pinned
+model belongs to that family (never arbitrary same-family substitution); otherwise the consult is refused as
 `advisor_unavailable` without spending a slot, and no other advisor is used.
 Omit the field to keep the routing table decision unchanged.
 
@@ -125,19 +125,40 @@ The acceptance launch fixture prepares its required build before installation.
 
 ## Routing table
 
-Advisor routing is configured via `<agentDir>/oracle-advisor/routing.json`.
-When absent or invalid (which logs a notice per session with receipt reason
-`table_invalid`), the advisor defaults to standard Claude dispatch.
-When present, consults pick an advisor profile based on:
-1. Task nature (`by_nature.design` or `by_nature.lowlevel`).
-2. Per-agent override (`by_agent[driver_agent][kind]`).
-3. Main-model family (`by_family[mainFamily][kind]`).
-4. Fallback to default dispatch.
+Advisor routing checks `<agentDir>/oracle-advisor/routing.v2.json` first and falls
+back to `<agentDir>/oracle-advisor/routing.json` only when the v2 sidecar is absent.
+If the selected table is invalid (which logs one warning per session with receipt
+reason `table_invalid`), there is no silent fallback to an older table; consults
+use legacy dispatch. When a valid v2 table is present, consults pick an advisor
+profile based on:
+1. Explicit `main_pick` (`advisor` parameter).
+2. One-shot 2nd-recurrence `escalation` on matching `work` failure digests.
+3. Task nature (`by_nature`: `visual_ui_3d`, `lowlevel_debug`, `architecture_plan`, `code_spec_review`).
+4. Per-agent override (`by_agent[driver_agent][kind]`).
+5. Driver-model family (`by_family[driverFamily][kind]`).
+6. Fallback to default dispatch.
 
-To edit routing, modify `<agentDir>/oracle-advisor/routing.json` directly. The JSON
-schema defines profiles (such as `claude` and `gpt`), family mappings, and nature
-overrides. Edits survive generation upgrades and uninstall (a modified table is kept
-as `routing_kept_modified`).
+To edit routing, modify `<agentDir>/oracle-advisor/routing.v2.json` (or legacy
+`routing.json`). Edits survive generation upgrades and uninstall (a modified table
+is kept as `routing_kept_modified`).
+
+## Staged rollout and rollback
+
+For zero-collision upgrades beside an active generation, use the staged modes:
+
+```sh
+node scripts/install.mjs --agent-dir "<agentDir>" --stage [--backup-suffix <str>]
+node scripts/install.mjs --agent-dir "<agentDir>" --activate <generation> [--backup-suffix <str>]
+node scripts/install.mjs --agent-dir "<agentDir>" --rollback <generation> [--backup-suffix <str>]
+```
+
+`--stage` verifies `dist/` hashes against an independent build manifest (or source
+tree), checks zero-drift policy without editing `omo.jsonc`, writes an exclusive
+(`wx`) backup of live `routing.json`, copies the new generation, and creates
+`routing.v2.json` only if absent while leaving the active shim and `current.json`
+untouched. `--activate` atomically switches the shim and `current.json` with
+backup verification and recovery. `--rollback` restores the verified backed-up
+shim and `current.json` byte-for-byte without `--uninstall` or `omo.jsonc` edits.
 
 ## Remove
 
